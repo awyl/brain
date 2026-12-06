@@ -19,7 +19,8 @@ preferences, what they did and what they learned with brain_remember, without as
 Read it before decisions that depend on their taste or way of working (languages, tools, architecture, style, \
 recommendations): brain_profile with the section for the task's domain (\"Work & tools\" for coding, \"Taste\" for \
 recommendations), or a subsection it lists for more detail; then brain_search for the specific choice. Call it with no \
-section only when the domain is unclear: that gives the overview. If it conflicts with the conversation, the \
+section only when the domain is unclear: that gives the overview. \"Work & tools\" opens with the owner's own rules, \
+verbatim: always follow them; they win over the rest of the profile. If it conflicts with the conversation, the \
 conversation wins.
 
 Record without being asked, with brain_remember, one fact per call, in their words, with the why when they give one \
@@ -132,7 +133,19 @@ fn call(vault: &Path, name: &Value, args: &Value) -> Value {
 
 fn profile(vault: &Path, section: &str) -> Result<String> {
     let text = fs::read_to_string(vault.join("me/profile.md")).map_err(|_| "no profile yet")?;
-    profile_part(search::split_frontmatter(&text).1.trim(), section)
+    let part = profile_part(search::split_frontmatter(&text).1.trim(), section)?;
+    let rules = fs::read_to_string(vault.join("me/agents.md")).unwrap_or_default();
+    Ok(with_rules(search::split_frontmatter(&rules).1.trim(), part))
+}
+
+/// The owner's own agent rules (me/agents.md, written only by them) go verbatim on top of the whole
+/// `## Work & tools` section. Skipped while the file holds nothing but headings.
+fn with_rules(rules: &str, part: String) -> String {
+    let whole_work = part.starts_with("## Work") && !part.lines().nth(1).is_some_and(|l| l.starts_with("### "));
+    if !whole_work || rules.lines().all(|l| l.trim().is_empty() || l.starts_with('#')) {
+        return part;
+    }
+    format!("# Owner's rules (verbatim; they win over everything below)\n\n{rules}\n\n---\n\n{part}")
 }
 
 /// The profile is two levels: `## Section` (summary bullets) and optional `### Subsection` (detail).
@@ -170,7 +183,18 @@ fn profile_part(body: &str, section: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::profile_part;
+    use super::{profile_part, with_rules};
+
+    #[test]
+    fn owner_rules_verbatim_on_work_only() {
+        let rules = "# AGENTS.md\n\n## Workflow\n\n- Evidence first — never guess.";
+        let work = profile_part(BODY, "work").unwrap();
+        let out = with_rules(rules, work.clone());
+        assert!(out.contains(&format!("\n\n{rules}\n\n---\n\n{work}")), "{out}");
+        assert_eq!(with_rules(rules, profile_part(BODY, "web").unwrap()), "## Work & tools\n### Web\n- plain HTML");
+        assert_eq!(with_rules(rules, profile_part(BODY, "taste").unwrap()), "## Taste\n- quiet places");
+        assert_eq!(with_rules("# Agent rules", work.clone()), work);
+    }
 
     const BODY: &str = "# Profile\n\n> Generated.\n\n## Work & tools\n- Rust first\n\n### Rust\n- no async\n\n### Web\n- plain HTML\n\n## Taste\n- quiet places";
 

@@ -122,6 +122,36 @@ fn semantic_text(text: &str) -> String {
     if aliases.is_empty() { body.to_string() } else { format!("{body}\nAlso known as: {aliases}") }
 }
 
+/// A body's facts, each with the `## ` heading above it: what gets indexed line by line, so one old
+/// bullet in a long hub can still be found. Headings, `Related:` lines and bare `[[links]]` aren't facts.
+fn fact_lines(body: &str) -> Vec<(&str, &str)> {
+    let mut heading = "";
+    let mut out = vec![];
+    for l in body.lines().map(str::trim) {
+        if let Some(h) = l.strip_prefix("## ") {
+            heading = h;
+            continue;
+        }
+        let fact = l.trim_start_matches("- ");
+        let bare_link = fact.starts_with("[[") && fact.ends_with("]]") && !fact[2..].contains("[[");
+        if !(l.is_empty() || l.starts_with('#') || l.starts_with("Related:") || bare_link) {
+            out.push((heading, fact));
+        }
+    }
+    out
+}
+
+/// One fact with its context, as indexed: note title, section heading, the fact.
+fn line_text(title: &str, heading: &str, fact: &str) -> String {
+    if heading.is_empty() { format!("{title}: {fact}") } else { format!("{title} › {heading}: {fact}") }
+}
+
+/// Every fact line of a file, as indexed.
+fn line_texts(text: &str) -> Vec<String> {
+    let t = title(text);
+    fact_lines(split_frontmatter(text).1).into_iter().map(|(h, f)| line_text(&t, h, f)).collect()
+}
+
 pub fn split_frontmatter(text: &str) -> (&str, &str) {
     if let Some(rest) = text.strip_prefix("---\n") {
         if let Some(i) = rest.find("\n---") {
@@ -162,8 +192,15 @@ fn vector(v: &Value) -> Vec<f32> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()
 }
 
-/// Embed new or changed files, drop deleted ones. Returns (vectors, how many were embedded).
-pub fn update_index(vault: &Path) -> Result<(HashMap<String, Vec<f32>>, usize)> {
+/// Stored embeddings: one per file (whole note), one per fact line (keyed by the line text's hash).
+pub struct Vectors {
+    pub notes: HashMap<String, Vec<f32>>,
+    lines: HashMap<String, Vec<f32>>,
+}
+
+/// Embed new or changed files and fact lines, drop deleted ones. Returns (vectors, how many texts were embedded).
+/// Lines are keyed by content, so editing one bullet in a hub embeds that bullet, not the whole hub.
+pub fn update_index(vault: &Path) -> Result<(Vectors, usize)> {
     let model = embed_model().ok_or("BRAIN_EMBED is not set")?;
     // One writer at a time across processes (server, cron, the agent running `brain search`).
     let lock = File::create(vault.join(".git/brain-index.lock"))?;
@@ -181,12 +218,25 @@ pub fn update_index(vault: &Path) -> Result<(HashMap<String, Vec<f32>>, usize)> 
     }
     let entries: serde_json::Map<String, Value> =
         docs.iter().map(|d| (d.rel.clone(), json!({ "hash": fnv(&d.text), "vec": vectors[&d.rel] }))).collect();
-    if !todo.is_empty() || entries.len() != old["entries"].as_object().map_or(0, |o| o.len()) {
+
+    let wanted: HashMap<String, String> = docs.iter().flat_map(|d| line_texts(&d.text)).map(|t| (fnv(&t).to_string(), t)).collect();
+    let mut lines: HashMap<String, Vec<f32>> = HashMap::new();
+    if same_model {
+        lines.extend(wanted.keys().filter_map(|h| Some((h.clone(), vector(old["lines"].get(h)?)))));
+    }
+    let missing: Vec<(&String, &String)> = wanted.iter().filter(|(h, _)| !lines.contains_key(*h)).collect();
+    for chunk in missing.chunks(BATCH) {
+        let texts: Vec<String> = chunk.iter().map(|(_, t)| (*t).clone()).collect();
+        lines.extend(chunk.iter().map(|(h, _)| (*h).clone()).zip(embed(&model, &texts, false)?));
+    }
+
+    let count = |k: &str| old[k].as_object().map_or(0, |o| o.len());
+    if !todo.is_empty() || !missing.is_empty() || entries.len() != count("entries") || lines.len() != count("lines") {
         let tmp = vault.join(".git/brain-index.json.part");
-        fs::write(&tmp, json!({ "model": model, "entries": entries }).to_string())?;
+        fs::write(&tmp, json!({ "model": model, "entries": entries, "lines": lines }).to_string())?;
         fs::rename(tmp, index_path(vault))?;
     }
-    Ok((vectors, todo.len()))
+    Ok((Vectors { notes: vectors, lines }, todo.len() + missing.len()))
 }
 
 pub fn dup_threshold() -> f32 {
@@ -201,12 +251,42 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub struct Hit {
     pub rel: String,
     pub title: String,
-    pub snippet: String,
+    /// The file's best-matching fact lines (up to 3), else its first fact.
+    pub lines: Vec<String>,
     /// Why it matched, e.g. "text 2.1, meaning 0.74".
     pub how: String,
 }
 
+/// BM25 over `units` (token lists) for query terms `q`: (unit index, score), best first, matches only.
+fn bm25(units: &[Vec<String>], q: &[String]) -> Vec<(usize, f32)> {
+    let avg = units.iter().map(Vec::len).sum::<usize>() as f32 / units.len().max(1) as f32;
+    let n = units.len() as f32;
+    let idf: Vec<f32> = q
+        .iter()
+        .map(|t| {
+            let df = units.iter().filter(|u| u.contains(t)).count() as f32;
+            ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+        })
+        .collect();
+    let mut rank: Vec<(usize, f32)> = units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let len = u.len() as f32;
+            let score = q.iter().zip(&idf).map(|(t, idf)| {
+                let tf = u.iter().filter(|x| *x == t).count() as f32;
+                idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / avg))
+            });
+            (i, score.sum())
+        })
+        .filter(|(_, s)| *s > 0.0)
+        .collect();
+    rank.sort_by(|a, b| b.1.total_cmp(&a.1));
+    rank
+}
+
 /// Top `k` files for `query`, best first. `include_private: false` skips notes tagged `private`.
+/// Files rank by three lists fused: whole-file text, best fact line's text, and meaning (whole note or best line).
 pub fn search(vault: &Path, query: &str, k: usize, include_private: bool) -> Result<Vec<Hit>> {
     let docs: Vec<Doc> = docs(vault).into_iter().filter(|d| include_private || !is_private(&d.text)).collect();
     let q: Vec<String> = tokens(query).into_iter().filter(|t| !STOPWORDS.contains(&t.as_str())).collect();
@@ -230,49 +310,66 @@ pub fn search(vault: &Path, query: &str, k: usize, include_private: bool) -> Res
             t
         })
         .collect();
-    let avg = doc_tokens.iter().map(Vec::len).sum::<usize>() as f32 / docs.len().max(1) as f32;
-    let df = |t: &String| doc_tokens.iter().filter(|d| d.contains(t)).count() as f32;
-    let n = docs.len() as f32;
-    let idf: HashMap<&String, f32> = q.iter().map(|t| (t, ((n - df(t) + 0.5) / (df(t) + 0.5) + 1.0).ln())).collect();
-    let mut text_rank: Vec<(usize, f32)> = doc_tokens
+    let text_rank = bm25(&doc_tokens, &q);
+
+    // Fact lines as their own units: (file index, fact as shown, fact with context as indexed).
+    let lines: Vec<(usize, &str, String)> = docs
         .iter()
         .enumerate()
-        .map(|(i, d)| {
-            let len = d.len() as f32;
-            let score = q.iter().map(|t| {
-                let tf = d.iter().filter(|x| *x == t).count() as f32;
-                idf[t] * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / avg))
-            });
-            (i, score.sum())
+        .flat_map(|(i, d)| {
+            let t = title(&d.text);
+            fact_lines(split_frontmatter(&d.text).1).into_iter().map(move |(h, f)| (i, f, line_text(&t, h, f)))
         })
-        .filter(|(_, s)| *s > 0.0)
         .collect();
-    text_rank.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let line_text_rank = bm25(&lines.iter().map(|l| tokens(&l.2)).collect::<Vec<_>>(), &q);
 
-    // Meaning: cosine similarity against the stored vectors.
+    // Meaning: cosine similarity against the stored vectors, per line and per whole note.
+    let mut line_meaning: Vec<(usize, f32)> = vec![];
     let mut meaning_rank: Vec<(usize, f32)> = vec![];
     if let Some(model) = embed_model() {
         let (vectors, _) = update_index(vault)?;
         let qv = embed(&model, &[query.to_string()], true)?.remove(0);
         let p = preset(&model);
         let floor = env::var("BRAIN_MIN_SIM").ok().and_then(|v| v.parse().ok()).unwrap_or(p.min_similarity);
-        meaning_rank = docs.iter().enumerate().filter_map(|(i, d)| Some((i, cosine(&qv, vectors.get(&d.rel)?)))).collect();
+        line_meaning =
+            lines.iter().enumerate().filter_map(|(j, l)| Some((j, cosine(&qv, vectors.lines.get(&fnv(&l.2).to_string())?)))).collect();
+        let mut best_of: HashMap<usize, f32> =
+            docs.iter().enumerate().filter_map(|(i, d)| Some((i, cosine(&qv, vectors.notes.get(&d.rel)?)))).collect();
+        for (j, c) in &line_meaning {
+            let e = best_of.entry(lines[*j].0).or_insert(*c);
+            *e = e.max(*c);
+        }
+        meaning_rank = best_of.into_iter().collect();
         meaning_rank.sort_by(|a, b| b.1.total_cmp(&a.1));
         let best = meaning_rank.first().map_or(0.0, |m| m.1);
         meaning_rank.retain(|(_, c)| *c >= floor && *c >= best - p.window);
         meaning_rank.truncate(k * 2);
+        line_meaning.sort_by(|a, b| b.1.total_cmp(&a.1));
+        line_meaning.retain(|(_, c)| *c >= floor && *c >= best - p.window);
     }
 
-    // Reciprocal rank fusion: robust without having to calibrate the two score scales against each other.
+    // Reciprocal rank fusion: robust without having to calibrate the score scales against each other.
+    let rrf = |rank: usize| 1.0 / (60.0 + rank as f32);
+    let mut line_score: HashMap<usize, f32> = HashMap::new();
+    for (rank, (j, _)) in line_text_rank.iter().take(k * 4).enumerate().chain(line_meaning.iter().take(k * 4).enumerate()) {
+        *line_score.entry(*j).or_default() += rrf(rank);
+    }
     let mut fused: HashMap<usize, (f32, Vec<String>)> = HashMap::new();
     for (rank, (i, score)) in text_rank.iter().take(k * 2).enumerate() {
         let e = fused.entry(*i).or_default();
-        e.0 += 1.0 / (60.0 + rank as f32);
+        e.0 += rrf(rank);
         e.1.push(format!("text {score:.1}"));
+    }
+    let mut seen = vec![false; docs.len()];
+    let best_lines = line_text_rank.iter().filter(|(j, _)| !std::mem::replace(&mut seen[lines[*j].0], true));
+    for (rank, (j, score)) in best_lines.take(k * 2).enumerate() {
+        let e = fused.entry(lines[*j].0).or_default();
+        e.0 += rrf(rank);
+        e.1.push(format!("line {score:.1}"));
     }
     for (rank, (i, score)) in meaning_rank.iter().enumerate() {
         let e = fused.entry(*i).or_default();
-        e.0 += 1.0 / (60.0 + rank as f32);
+        e.0 += rrf(rank);
         e.1.push(format!("meaning {score:.2}"));
     }
     let mut fused: Vec<_> = fused.into_iter().collect();
@@ -282,9 +379,19 @@ pub fn search(vault: &Path, query: &str, k: usize, include_private: bool) -> Res
         .take(k)
         .map(|(i, (_, how))| {
             let d = &docs[i];
-            Hit { rel: d.rel.clone(), title: title(&d.text), snippet: snippet(&d.text, &q), how: how.join(", ") }
+            let mut mine: Vec<(&usize, &f32)> = line_score.iter().filter(|(j, _)| lines[**j].0 == i).collect();
+            mine.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(b.0)));
+            let mut shown: Vec<String> = mine.iter().take(3).map(|(j, _)| short(lines[**j].1)).collect();
+            if shown.is_empty() {
+                shown.push(snippet(&d.text, &q));
+            }
+            Hit { rel: d.rel.clone(), title: title(&d.text), lines: shown, how: how.join(", ") }
         })
         .collect())
+}
+
+fn short(fact: &str) -> String {
+    fact.chars().take(160).collect()
 }
 
 /// Words too common to mean anything in a query.
@@ -330,7 +437,7 @@ fn snippet(text: &str, q: &[String]) -> String {
         .filter(|l| tokens(l).iter().any(|t| q.contains(t)))
         .or(lines.first())
         .unwrap_or(&"");
-    best.trim_start_matches("- ").chars().take(120).collect()
+    short(best.trim_start_matches("- "))
 }
 
 #[cfg(test)]
@@ -360,6 +467,34 @@ mod tests {
         assert!(is_private("---\ntags: [health, private]\n---\n# x\n"));
         assert!(!is_private("---\ntags: [privateer]\n---\n# x\n"));
         assert!(!is_private("# no frontmatter, tags: [private]\n"));
+    }
+
+    #[test]
+    fn fact_lines_keep_headings_skip_links() {
+        let body = "# Work\n- 2026-10-03 · Rust first\n## Style\n- 2026-10-13 · \"use latest crates\" ([[yanis]])\n- [[nix]]\n\nRelated: [[a]]\n";
+        assert_eq!(fact_lines(body), [("", "2026-10-03 · Rust first"), ("Style", "2026-10-13 · \"use latest crates\" ([[yanis]])")]);
+        assert_eq!(line_text("Work", "Style", "x"), "Work › Style: x");
+    }
+
+    #[test]
+    fn old_bullet_in_long_hub_surfaces() {
+        if semantic_enabled() {
+            return; // needs aiproxy; this test covers the full-text half
+        }
+        let dir = std::env::temp_dir().join(format!("brain-search-{}", std::process::id()));
+        fs::create_dir_all(dir.join("me")).unwrap();
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        let mut hub = "---\ntags: [me]\nupdated: 2026-12-06\n---\n# Work & tools\n## Style\n- 2026-10-13 · then clippy fix and cargo fmt\n".to_string();
+        for n in 0..60 {
+            hub += &format!("- 2026-12-0{} · aiproxy skill tweak number {n}\n", n % 6 + 1);
+        }
+        fs::write(dir.join("me/work.md"), hub).unwrap();
+        fs::write(dir.join("notes/fmt.md"), "---\ntype: topic\ntags: []\n---\n# Formatting\n- 2026-11-01 · cargo fmt on save\n").unwrap();
+        let hits = search(&dir, "clippy fmt", 8, false).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hits[0].rel, "me/work.md", "{:?}", hits.iter().map(|h| &h.rel).collect::<Vec<_>>());
+        assert_eq!(hits[0].lines, ["2026-10-13 · then clippy fix and cargo fmt"]);
+        assert!(hits[0].how.contains("line"), "{}", hits[0].how);
     }
 
     #[test]

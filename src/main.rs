@@ -67,6 +67,7 @@ const TEMPLATE: &[(&str, &str)] = &[
     ("_templates/source.md", include_str!("../template/_templates/source.md")),
     ("me/profile.md", include_str!("../template/me/profile.md")),
     ("me/work.md", include_str!("../template/me/work.md")),
+    ("me/agents.md", include_str!("../template/me/agents.md")),
     ("_meta/rules.md", include_str!("../template/_meta/rules.md")),
     ("inbox/.gitkeep", ""),
     ("notes/.gitkeep", ""),
@@ -149,7 +150,8 @@ fn search_cmd(vault: &Path, query: &str, include_private: bool) -> Result<String
         .map(|h| {
             let name = Path::new(&h.rel).file_stem().unwrap_or_default().to_string_lossy();
             let dir = if h.rel.starts_with("notes/") { String::new() } else { format!("{} ", h.rel) };
-            format!("[[{name}]] {dir}{}: {}  ({})", h.title, h.snippet, h.how)
+            let more: String = h.lines.iter().skip(1).map(|l| format!("\n    · {l}")).collect();
+            format!("[[{name}]] {dir}{}: {}  ({}){more}", h.title, h.lines[0], h.how)
         })
         .collect::<Vec<_>>()
         .join("\n"))
@@ -259,7 +261,7 @@ fn run(server: Server, cfg: Config) {
         let vault = cfg.vault.clone();
         // Index the vault up front, so the first search doesn't wait.
         thread::spawn(move || match search::update_index(&vault) {
-            Ok((v, n)) => eprintln!("search index: {} files ({n} embedded)", v.len()),
+            Ok((v, n)) => eprintln!("search index: {} files ({n} texts embedded)", v.notes.len()),
             Err(e) => eprintln!("search index unavailable (full-text only): {e}"),
         });
     }

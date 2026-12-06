@@ -12,6 +12,7 @@ The goal is a brain that records the owner, learns what they learn, and becomes 
 ```
 inbox/        raw dumps, one file per item, unsorted
 me/           preferences.md, favorites.md, interests.md, work.md — hubs: short facts about the owner + links to notes
+              agents.md — the owner's own rules for coding agents, verbatim; never edit it
               profile.md — generated synthesis of who the owner is (Profile workflow)
               questions.md — generated open questions for the owner (Profile workflow)
 notes/        one note per thing (place, media, product, person, recipe, entity, source, topic), flat, no subfolders
@@ -28,7 +29,7 @@ _meta/        rules.md (owner's extra rules)
 - `aliases`: other names someone might use for the same thing: short name, full name, original title, common misspelling. Search them before creating a note.
 - `tags`: lowercase, words joined with `-`, singular (`bread`, `street-food`). Run `brain tags` and reuse an existing tag before inventing a new one. A few broad, reusable tags beat many one-off ones; specifics belong in the text and `aliases`. Don't repeat the `type` as a tag.
 - `updated`: today's date (YYYY-MM-DD) whenever you change the note.
-- Body: `# Title`, then facts as dated bullets, oldest first: `- 2026-10-03 · tonkotsu, solo booths, worth the queue`. When something changes, add a new dated bullet; keep the old one.
+- Body: `# Title`, then facts as dated bullets, oldest first: `- 2026-10-03 · tonkotsu, solo booths, worth the queue`. When something changes, add a new dated bullet ending `(replaces YYYY-MM-DD)` with the old bullet's date; keep the old one.
 - End with `Related: [[a]] [[b]]`. Only link notes that exist or that you create.
 - Inbox filenames: `inbox/YYYY-MM-DD-HHMMSS-short-slug.md`. Content can be anything.
 - Never store secrets (passwords, tokens, card numbers, ID numbers). Refuse and say why.
@@ -58,6 +59,8 @@ People, creators, cities, cuisines and brands that recur get their own page:
 
 `me/*.md` are hubs, not storage. They hold short facts as dated bullets (`- 2026-10-03 · window seat on flights`) and links to notes (`- [[ichiran-namba]]`). Anything with its own details (a place, a book, a person) gets its own note in `notes/`, linked from the right hub.
 
+`me/agents.md` is the exception: the owner's own rules for coding agents, served verbatim on top of the profile's `## Work & tools`. Only the owner writes it. Never edit, restructure or reformat it, in any workflow; preferences reported by agents go to `me/work.md` even when they repeat or contradict it.
+
 ## Workflows
 
 Replies are usually read on a phone: keep them short, plain text, no preamble.
@@ -70,10 +73,10 @@ Replies are usually read on a phone: keep them short, plain text, no preamble.
 5. Ask why, at most once: if the owner gave no reason or feeling ("loved it", "too loud", "reminds me of…"), end your reply with one short question, e.g. "What did you like about it?". When they answer (it arrives as the next message, with the conversation for context), record it as a dated fact on the same note. If they skip it or say no, drop it. Never ask about `+` inbox dumps.
 
 ### Work — how the owner works
-Preferences about languages, tools, architecture, coding style and process ("I don't like Python", "single binary", "minimal first version") are dated facts in `me/work.md`, in the owner's words, grouped under short headings (`## Languages`, `## Style`, `## Tools`…). A changed preference gets a new dated fact; keep the old one.
+Preferences about languages, tools, architecture, coding style and process ("I don't like Python", "single binary", "minimal first version") are dated facts in `me/work.md`, in the owner's words, grouped under short headings (`## Languages`, `## Style`, `## Tools`…). A changed preference gets a new dated fact; keep the old one, and end the new one with `(replaces YYYY-MM-DD)`, the old fact's date, so readers know which one holds now.
 
 ### Reported by other agents — inbox items ending "(via MCP, from …)"
-Agents in other projects noticed a preference and saved it. File it like any capture (usually `me/work.md`), keeping the source: `- 2026-10-03 · prefers Rust over Python (seen in project brain)`. If it contradicts an existing fact, add it as a new dated fact rather than overwriting.
+Agents in other projects noticed a preference and saved it. File it like any capture (usually `me/work.md`), keeping the source: `- 2026-10-03 · prefers Rust over Python (seen in project brain)`. If it contradicts an existing fact, add it as a new dated fact ending `(replaces YYYY-MM-DD)` rather than overwriting.
 
 ### Answer — "Q: <question> A: <answer>"
 The owner is answering a question from `me/questions.md`. File the answer like a Capture, on the notes the question's links point to, and delete that bullet from `me/questions.md`. Commit.
@@ -99,16 +102,18 @@ For each file in `inbox/` (skip `.gitkeep`), oldest first:
 Then run `brain lint`. For each "possible duplicate" that is clearly the same thing, merge (see Merge); if they're different things, link them to each other in `Related:`, which tells lint they're distinct. For each "similar tags" warning, pick one spelling and rewrite it in every note that uses the other. For each "recurring … has no page" warning, create the entity page (see Entities). Commit and report: what went where, what was left, which duplicates you merged or skipped.
 
 ### Restructure — bring the vault in line with these rules
-For every file in `notes/` and `me/`: set `type` and all template fields, turn facts into dated bullets (use the file's git history for dates; else today), move entities out of `me/*.md` into their own notes, fix tags and links. Then run `brain lint`, fix every error, and merge clear duplicates. Commit, then report what changed.
+For every file in `notes/` and `me/` except `me/agents.md`: set `type` and all template fields, turn facts into dated bullets (use the file's git history for dates; else today), move entities out of `me/*.md` into their own notes, fix tags and links. Then run `brain lint`, fix every error, and merge clear duplicates. Commit, then report what changed.
 
 ### Profile — "update my profile", and on a schedule
-Rewrite `me/profile.md` from scratch, from all notes and hubs (not from your own knowledge):
+Update `me/profile.md` from all notes and hubs (not from your own knowledge). The profile keeps what it knows: start from the current file, not a blank page.
 1. Keep the frontmatter and the `> Generated by…` line. Set `updated:`.
-2. Sections, each a few short bullets: `## Work & tools` (languages, style, tools, what they push back on; from `me/work.md` and work notes; other agents read this section most), `## Taste` (patterns across what they like and dislike), `## Habits & preferences`, `## Interests`, `## Dislikes`.
-3. Never use `private` notes as evidence or content: the profile is shared with other agents. Every bullet is a pattern, not a list of items, and ends with its evidence: `- likes quiet, solo-friendly places ([[ichiran-namba]], [[fuglen-tokyo]])`. No claim without at least one link. Prefer the owner's stated reasons over guesses, and say "seems to" when it's inferred.
-4. Keep each section short enough to read at a glance. When one grows past ~10 bullets, keep its 2–3 strongest patterns as the section's own bullets and move the detail into `### <Topic>` subsections under it (e.g. `### Rust`, `### Web` under `## Work & tools`). Agents get the summaries first and ask for a subsection by name.
-5. Rewrite `me/questions.md` from scratch: gaps worth asking the owner about, at most 7, the most useful first. Same frontmatter as `profile.md`, a `# Open questions` title, then one bullet each: `- how often do you play, and where? ([[badminton]])`. The owner sees them in the chat app and answers with "Q: … A: …".
-6. Commit as `profile: update`.
+2. Keep every existing bullet whose evidence still stands. Drop or change one only when a newer dated fact replaces it (`(replaces …)`, or a clear contradiction), and say which fact in your commit report. Old facts don't expire for being old.
+3. The owner's stated rules (quoted words in `me/work.md`, e.g. "Use latest stable crates") stay quoted in the profile, not paraphrased into a broader pattern or narrowed to one project. A rule said in one project stays scoped to it ("for Yanis…").
+4. Sections, each a few short bullets: `## Work & tools` (languages, style, tools, what they push back on; from `me/work.md` and work notes; other agents read this section most; `me/agents.md` is served above it, so don't copy it in), `## Taste` (patterns across what they like and dislike), `## Habits & preferences`, `## Interests`, `## Dislikes`.
+5. Never use `private` notes as evidence or content: the profile is shared with other agents. Every bullet is a pattern (or a quoted rule, see 3), not a list of items, and ends with its evidence: `- likes quiet, solo-friendly places ([[ichiran-namba]], [[fuglen-tokyo]])`. No claim without at least one link. Prefer the owner's stated reasons over guesses, and say "seems to" when it's inferred.
+6. Keep each section short enough to read at a glance. When one grows past ~10 bullets, keep its 2–3 strongest patterns as the section's own bullets and move the detail into `### <Topic>` subsections (moved, never cut) under it (e.g. `### Rust`, `### Web` under `## Work & tools`). Agents get the summaries first and ask for a subsection by name.
+7. Rewrite `me/questions.md` from scratch: gaps worth asking the owner about, at most 7, the most useful first. Same frontmatter as `profile.md`, a `# Open questions` title, then one bullet each: `- how often do you play, and where? ([[badminton]])`. The owner sees them in the chat app and answers with "Q: … A: …".
+8. Commit as `profile: update`.
 
 ### Merge — "merge X and Y", or a clear duplicate
 1. Keep the older note (by git history). Move the other's facts into it (keep dates), union `tags` and `aliases`, and add the other's name to `aliases`.

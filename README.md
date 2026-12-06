@@ -103,7 +103,7 @@ After each agent run, `brain` checks the notes that run changed. On problems, th
 ## The brain
 
 What makes it more than a notebook (see [VISION.md](VISION.md)):
-- **Profile:** `me/profile.md` is a generated synthesis of who you are (taste, habits, interests, dislikes). Every claim links its evidence. Gaps go to `me/questions.md`: the **Q** button in the chat lists them, tap one to answer. It's rebuilt by the daily job when notes changed, or on "update my profile". The agent reads it for "would I like…" questions.
+- **Profile:** `me/profile.md` is a generated synthesis of who you are (taste, habits, interests, dislikes). Every claim links its evidence. Gaps go to `me/questions.md`: the **Q** button in the chat lists them, tap one to answer. It's updated by the daily job when notes changed (bullets are kept until a newer fact replaces them), or on "update my profile". The agent reads it for "would I like…" questions.
 - **Entities:** creators, cities, cuisines and brands that appear in 2 or more notes get an `entity` page linking them. Lint warns about recurring names without one; Tidy creates them.
 - **Why:** when a capture has no reason or feeling, the agent asks one short follow-up and records the answer.
 - **Links:** shared URLs are fetched (`brain fetch`). An article becomes a `source` note with an LLM summary and your take; a reference page becomes a linked fact on the thing it's about.
@@ -131,7 +131,7 @@ The quick-tunnel URL changes on every restart, which breaks the shortcut; a name
 
 | Tool | What |
 |---|---|
-| `brain_profile(section?)` | The profile overview (section summaries, subsection names), or one section or `### ` subsection by name (e.g. `Work & tools`, `Rust`). |
+| `brain_profile(section?)` | The profile overview (section summaries, subsection names), or one section or `### ` subsection by name (e.g. `Work & tools`, `Rust`). The whole `Work & tools` section opens with `me/agents.md` verbatim: your own agent rules, which the librarian never edits. |
 | `brain_search(query)` | Search notes by words and meaning. |
 | `brain_note(name)` | One note in full. |
 | `brain_remember(text, source?)` | Save a preference, something the user did or learned, **to `inbox/` only**. Tidy files it with its source. |
@@ -177,7 +177,7 @@ Through aiproxy (`/mcp`, `/mcp/brain`, or pi's aiproxy extension), agents get th
 
 `brain search "cozy place for a flat white"` combines two rankings:
 - **Full text (BM25):** words in the body, frontmatter values, titles and aliases (counted 3×). Pure Rust, no index.
-- **Meaning:** embeddings from aiproxy's `/v1/embeddings` (`BRAIN_EMBED`; aiproxy's `embeddings-local/*` models run on its CPU, no keys). The vectors live in `$VAULT_DIR/.git/brain-index.json` (never committed) and get updated incrementally after every agent run. `serve` builds the index at startup.
+- **Meaning:** embeddings from aiproxy's `/v1/embeddings` (`BRAIN_EMBED`; aiproxy's `embeddings-local/*` models run on its CPU, no keys). Each note and each fact line gets its own vector, so one old bullet in a long hub like `me/work.md` still surfaces; a hit shows its best 3 matching lines. The vectors live in `$VAULT_DIR/.git/brain-index.json` (never committed) and get updated incrementally after every agent run. `serve` builds the index at startup.
 
 The two lists are merged by reciprocal rank fusion. Each hit shows why it matched (`text 7.0, meaning 0.65`).
 The agent uses `brain search` before creating a note (to avoid duplicates) and to answer fuzzy questions.
