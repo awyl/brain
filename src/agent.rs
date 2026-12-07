@@ -5,7 +5,8 @@
 //!   BRAIN_MCP       aiproxy MCP servers to offer as tools (its X-MCP-Servers header, e.g. `searxng,ctx7`); unset = none
 //!
 //! Local tools: read/write/edit files inside the vault (never .git/), and `run` for an allowlist of commands,
-//! executed without a shell. This is the agent's whole reach: fetched pages are untrusted input.
+//! executed without a shell; `batch` runs several of these in one round. This is the agent's whole reach: fetched
+//! pages are untrusted input.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -91,17 +92,44 @@ pub fn run_with(llm: &Llm, vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)
         for c in &calls {
             let name = c["function"]["name"].as_str().unwrap_or("");
             let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-            on(Event::Status(summary(name, &args)));
-            let out = match local(vault, name, &args) {
-                Some(r) => r,
-                None => mcp_tool(llm, name, &args),
-            }
-            .unwrap_or_else(|e| format!("Error: {e}"));
-            messages.push(json!({ "role": "tool", "tool_call_id": c["id"], "content": truncate(out) }));
+            let out = exec(llm, vault, name, &args, on);
+            messages.push(json!({ "role": "tool", "tool_call_id": c["id"], "content": truncate(out, MAX_OUTPUT) }));
         }
         sep |= !text.is_empty();
     }
     Err(format!("agent stopped after {MAX_ROUNDS} rounds without a final answer").into())
+}
+
+/// One tool call, as text for the model: errors are results too, so it can correct itself.
+fn exec(llm: &Llm, vault: &Path, name: &str, args: &Value, on: &mut dyn FnMut(Event)) -> String {
+    if name == "batch" {
+        return batch(llm, vault, args, on);
+    }
+    on(Event::Status(summary(name, args)));
+    match local(vault, name, args) {
+        Some(r) => r,
+        None => mcp_tool(llm, name, args),
+    }
+    .unwrap_or_else(|e| format!("Error: {e}"))
+}
+
+/// Several calls in one round, run in order; each result is labelled and gets an equal share of the output limit.
+fn batch(llm: &Llm, vault: &Path, args: &Value, on: &mut dyn FnMut(Event)) -> String {
+    let calls = args["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if calls.is_empty() {
+        return "Error: `calls` must be a non-empty list of {tool, args}".into();
+    }
+    let share = MAX_OUTPUT / calls.len();
+    let parts: Vec<String> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let (name, args) = (c["tool"].as_str().unwrap_or(""), &c["args"]);
+            let out = if name == "batch" { "Error: batch can't contain batch".into() } else { exec(llm, vault, name, args, on) };
+            format!("## {}. {}\n{}", i + 1, summary(name, args), truncate(out, share))
+        })
+        .collect();
+    parts.join("\n\n")
 }
 
 /// AGENTS.md is the librarian's rulebook; _meta/rules.md holds the owner's own additions.
@@ -109,7 +137,8 @@ fn system_prompt(vault: &Path) -> String {
     let read = |p| fs::read_to_string(vault.join(p)).unwrap_or_default();
     format!(
         "{}\n\n# Owner's rules (_meta/rules.md)\n\n{}\n\n# Tools\n\nYou work in the vault through tools; paths are relative to the vault root. \
-         Shell commands go through `run` as an argument list (no shell: no pipes, globs or quotes). Today is {}.",
+         Shell commands go through `run` as an argument list (no shell: no pipes, globs or quotes). Steps that don't depend on each other go in one round: several tool \
+         calls at once, or one `batch` call. Today is {}.",
         read("AGENTS.md"),
         read("_meta/rules.md"),
         chrono::Local::now().format("%Y-%m-%d"),
@@ -175,6 +204,14 @@ fn local_tools() -> Vec<Value> {
              Allowed: git, grep, ls, date, brain lint|search|tags|fetch.",
             json!({ "argv": { "type": "array", "items": s } }),
             &["argv"],
+        ),
+        tool(
+            "batch",
+            "Run several tool calls in one step, in order, e.g. [{\"tool\": \"read\", \"args\": {\"path\": \"me/work.md\"}}, \
+             {\"tool\": \"run\", \"args\": {\"argv\": [\"brain\", \"search\", \"coffee\"]}}]. Any tool except batch. Returns each result, numbered.",
+            json!({ "calls": { "type": "array", "items": { "type": "object",
+                "properties": { "tool": s, "args": { "type": "object" } }, "required": ["tool", "args"] } } }),
+            &["calls"],
         ),
     ]
 }
@@ -267,9 +304,9 @@ fn summary(name: &str, args: &Value) -> String {
     format!("{name} {arg}").trim_end().to_string()
 }
 
-fn truncate(mut s: String) -> String {
-    if s.len() > MAX_OUTPUT {
-        let mut end = MAX_OUTPUT;
+fn truncate(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
         while !s.is_char_boundary(end) {
             end -= 1;
         }
@@ -302,6 +339,27 @@ mod tests {
         for bad in ["rm -rf .", "git config alias.x !sh", "git -c core.hooksPath=x commit", "grep -r key /etc", "ls ..", "brain serve", "sh -c ls"] {
             assert!(!ok(bad), "{bad}");
         }
+    }
+
+    /// One `batch` call runs several tools in order; each result is labelled; batch can't nest.
+    #[test]
+    fn batch_runs_calls_in_order() {
+        let vault = env::temp_dir().join(format!("brain-batch-test-{}", std::process::id()));
+        fs::create_dir_all(&vault).unwrap();
+        let llm = Llm { proxy: Proxy { url: "http://127.0.0.1:1".into(), token: None }, model: "m".into(), mcp: None, session: "s".into() };
+        let args = json!({ "calls": [
+            { "tool": "write", "args": { "path": "inbox/a.md", "content": "A" } },
+            { "tool": "read", "args": { "path": "inbox/a.md" } },
+            { "tool": "batch", "args": { "calls": [] } },
+        ]});
+        let mut events = vec![];
+        let out = exec(&llm, &vault, "batch", &args, &mut |e| events.push(match e {
+            Event::Delta(t) | Event::Status(t) => t,
+        }));
+        assert_eq!(out, "## 1. Write inbox/a.md\nok\n\n## 2. Read inbox/a.md\nA\n\n## 3. Batch\nError: batch can't contain batch");
+        assert_eq!(events, ["Write inbox/a.md", "Read inbox/a.md"]);
+        assert!(exec(&llm, &vault, "batch", &json!({}), &mut |_| {}).starts_with("Error:"));
+        fs::remove_dir_all(&vault).unwrap();
     }
 
     /// Full loop against a fake aiproxy: round 1 calls `write`, round 2 answers.

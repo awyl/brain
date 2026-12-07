@@ -200,6 +200,7 @@ aiproxy holds the provider keys, so `brain` only needs `AIPROXY_URL`, `AIPROXY_T
 |---|---|
 | `read` / `write` / `edit` | Files inside the vault. Never `.git/`, never `..`. |
 | `run` | An argument list, no shell: `git` (no `config`, no `-c`), `grep` and `ls` (no paths outside the vault), `date`, `brain lint\|search\|tags\|fetch`. |
+| `batch` | Several of the other tools in one round, run in order, results numbered; saves rounds when steps don't depend on each other. |
 | `<server>__<tool>` | aiproxy MCP tools from the servers in `BRAIN_MCP`, e.g. `searxng__search`. If `/mcp` is down, the agent runs without them. |
 
 The system prompt is the vault's `AGENTS.md` plus `_meta/rules.md`. A run stops after 40 rounds.
