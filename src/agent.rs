@@ -27,7 +27,7 @@ pub struct Llm {
     pub proxy: Proxy,
     pub model: String,
     pub mcp: Option<String>,
-    /// One id per run, sent as `x-opencode-session`: OpenCode Go requires it, and it keeps the rounds on one prompt cache.
+    /// Sent as `x-opencode-session`: OpenCode Go requires it and keys its prompt cache on it (one per chat, see turn.rs).
     pub session: String,
 }
 
@@ -59,11 +59,20 @@ impl Llm {
 }
 
 /// Run the agent with `prompt` until it answers without tool calls. Caller holds the vault lock.
-pub fn run(vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<String> {
-    run_with(&Llm::from_env()?, vault, prompt, on)
+/// `model` overrides BRAIN_MODEL for this run (the chat's pick); None = BRAIN_MODEL.
+pub fn run(vault: &Path, prompt: &str, model: Option<&str>, on: &mut dyn FnMut(Event)) -> Result<String> {
+    let mut llm = Llm::from_env()?;
+    if let Some(m) = model {
+        llm.model = m.to_string();
+    }
+    run_with(&llm, vault, &mut vec![json!({ "role": "user", "content": prompt })], None, on)
 }
 
-pub fn run_with(llm: &Llm, vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<String> {
+/// Continue `messages` (the conversation, without the system prompt) until the model answers without tool calls,
+/// and return that answer. Each message it adds, and each round's token use, also goes to `on` as Event::Record:
+/// an assistant message only together with its tool results, so a stored transcript never has a call without a result.
+/// `summary`: earlier turns compacted away (turn.rs), appended to the system prompt.
+pub fn run_with(llm: &Llm, vault: &Path, messages: &mut Vec<Value>, summary: Option<&str>, on: &mut dyn FnMut(Event)) -> Result<String> {
     let mut tools = local_tools();
     if llm.mcp.is_some() {
         // MCP being down shouldn't stop note-taking: run without those tools.
@@ -74,28 +83,37 @@ pub fn run_with(llm: &Llm, vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)
             Err(e) => eprintln!("agent: MCP tools unavailable: {e}"),
         }
     }
-    let mut messages = vec![json!({ "role": "system", "content": system_prompt(vault) }), json!({ "role": "user", "content": prompt })];
-    // Text from an earlier round ("Let me check…") is set apart from the next round's text.
-    let mut sep = false;
+    let mut system = system_prompt(vault);
+    if let Some(s) = summary {
+        system += &format!("\n\n# Earlier in this chat (summary)\n\n{s}");
+    }
+    let system = json!({ "role": "system", "content": system });
     for _ in 0..MAX_ROUNDS {
-        let body = json!({ "model": llm.model, "messages": messages, "tools": tools, "stream": true });
-        let (text, calls) = stream(llm.post("/v1/chat/completions", &body)?, &mut |t| {
-            if std::mem::take(&mut sep) {
-                on(Event::Delta("\n\n".into()));
-            }
-            on(Event::Delta(t.into()))
-        })?;
+        let all: Vec<&Value> = std::iter::once(&system).chain(messages.iter()).collect();
+        let body = json!({ "model": llm.model, "messages": all, "tools": tools, "stream": true, "stream_options": { "include_usage": true } });
+        let (text, calls, usage) = stream(llm.post("/v1/chat/completions", &body)?, &mut |t| on(Event::Delta(t.into())))?;
+        if let Some(u) = usage {
+            let (prompt, cached) = (u["prompt_tokens"].as_u64().unwrap_or(0), u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0));
+            eprintln!("llm {}: {prompt} prompt tokens, {cached} cached", llm.model);
+            on(Event::Record(json!({ "type": "usage", "prompt": prompt, "cached": cached })));
+        }
         if calls.is_empty() {
+            let reply = json!({ "role": "assistant", "content": text });
+            on(Event::Record(reply.clone()));
+            messages.push(reply);
             return Ok(text.trim().to_string());
         }
-        messages.push(json!({ "role": "assistant", "content": text, "tool_calls": calls }));
+        let mut round = vec![json!({ "role": "assistant", "content": text, "tool_calls": calls })];
         for c in &calls {
             let name = c["function"]["name"].as_str().unwrap_or("");
             let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
             let out = exec(llm, vault, name, &args, on);
-            messages.push(json!({ "role": "tool", "tool_call_id": c["id"], "content": truncate(out, MAX_OUTPUT) }));
+            round.push(json!({ "role": "tool", "tool_call_id": c["id"], "content": truncate(out, MAX_OUTPUT) }));
         }
-        sep |= !text.is_empty();
+        for m in round {
+            on(Event::Record(m.clone()));
+            messages.push(m);
+        }
     }
     Err(format!("agent stopped after {MAX_ROUNDS} rounds without a final answer").into())
 }
@@ -132,6 +150,23 @@ fn batch(llm: &Llm, vault: &Path, args: &Value, on: &mut dyn FnMut(Event)) -> St
     parts.join("\n\n")
 }
 
+/// One call without tools: the conversation in `text` condensed so the chat can go on without it.
+/// `previous`: the summary from an earlier compaction, which this one replaces.
+pub fn summarize(llm: &Llm, previous: Option<&str>, text: &str) -> Result<String> {
+    let mut prompt = String::from(
+        "Summarize this conversation so it can continue without it. Keep: what the user wants and decided, facts they \
+         stated (in their words), what was looked up or changed in the vault (file paths), and anything still open. \
+         Short bullets, no preamble.",
+    );
+    if let Some(p) = previous {
+        prompt += &format!("\n\n# Previous summary (update it)\n\n{p}");
+    }
+    prompt += &format!("\n\n# Conversation\n\n{text}");
+    let body = json!({ "model": llm.model, "messages": [{ "role": "user", "content": prompt }], "stream": true });
+    let (summary, ..) = stream(llm.post("/v1/chat/completions", &body)?, &mut |_| {})?;
+    Ok(summary.trim().to_string())
+}
+
 /// AGENTS.md is the librarian's rulebook; _meta/rules.md holds the owner's own additions.
 fn system_prompt(vault: &Path) -> String {
     let read = |p| fs::read_to_string(vault.join(p)).unwrap_or_default();
@@ -145,10 +180,12 @@ fn system_prompt(vault: &Path) -> String {
     )
 }
 
-/// Read an OpenAI SSE stream: text deltas go to `on`; tool calls are assembled from their fragments.
-fn stream(body: ureq::Body, on: &mut dyn FnMut(&str)) -> Result<(String, Vec<Value>)> {
+/// Read an OpenAI SSE stream: text deltas go to `on`; tool calls are assembled from their fragments;
+/// `usage` comes in the last chunk when the request asked for it (stream_options.include_usage).
+fn stream(body: ureq::Body, on: &mut dyn FnMut(&str)) -> Result<(String, Vec<Value>, Option<Value>)> {
     let mut text = String::new();
     let mut calls: Vec<Value> = vec![];
+    let mut usage = None;
     for line in BufReader::new(body.into_reader()).lines() {
         let line = line?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
@@ -158,6 +195,9 @@ fn stream(body: ureq::Body, on: &mut dyn FnMut(&str)) -> Result<(String, Vec<Val
         let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
         if let Some(e) = v.get("error") {
             return Err(format!("LLM error: {e}").into());
+        }
+        if v["usage"].is_object() {
+            usage = Some(v["usage"].clone());
         }
         let delta = &v["choices"][0]["delta"];
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
@@ -180,7 +220,7 @@ fn stream(body: ureq::Body, on: &mut dyn FnMut(&str)) -> Result<(String, Vec<Val
             }
         }
     }
-    Ok((text, calls))
+    Ok((text, calls, usage))
 }
 
 fn local_tools() -> Vec<Value> {
@@ -291,7 +331,7 @@ fn allowed(argv: &[String]) -> Result<()> {
 }
 
 /// "Edit me/favorites.md", "Run git commit -m …": the step as the page shows it.
-fn summary(name: &str, args: &Value) -> String {
+pub(crate) fn summary(name: &str, args: &Value) -> String {
     let arg = match &args["argv"] {
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
         _ => args["path"].as_str().or(args["query"].as_str()).unwrap_or("").to_string(),
@@ -353,9 +393,7 @@ mod tests {
             { "tool": "batch", "args": { "calls": [] } },
         ]});
         let mut events = vec![];
-        let out = exec(&llm, &vault, "batch", &args, &mut |e| events.push(match e {
-            Event::Delta(t) | Event::Status(t) => t,
-        }));
+        let out = exec(&llm, &vault, "batch", &args, &mut |e| if let Event::Status(t) = e { events.push(t) });
         assert_eq!(out, "## 1. Write inbox/a.md\nok\n\n## 2. Read inbox/a.md\nA\n\n## 3. Batch\nError: batch can't contain batch");
         assert_eq!(events, ["Write inbox/a.md", "Read inbox/a.md"]);
         assert!(exec(&llm, &vault, "batch", &json!({}), &mut |_| {}).starts_with("Error:"));
@@ -373,26 +411,35 @@ mod tests {
                     + "\n\n"
                     + r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hi\"}"}}]}}]}"#
                     + "\n\ndata: [DONE]\n\n",
-                r#"data: {"choices":[{"delta":{"content":"Saved "}}]}"#.to_string() + "\n\n" + r#"data: {"choices":[{"delta":{"content":"it."}}]}"# + "\n\ndata: [DONE]\n\n",
+                r#"data: {"choices":[{"delta":{"content":"Saved "}}]}"#.to_string() + "\n\n" + r#"data: {"choices":[{"delta":{"content":"it."}}]}"#
+                    + "\n\n" + r#"data: {"choices":[],"usage":{"prompt_tokens":900,"prompt_tokens_details":{"cached_tokens":800}}}"# + "\n\ndata: [DONE]\n\n",
             ];
             for (mut req, body) in server.incoming_requests().zip(rounds) {
                 let mut sent = String::new();
                 req.as_reader().read_to_string(&mut sent).unwrap();
-                assert!(sent.contains("\"model\":\"m\""));
+                assert!(sent.contains("\"model\":\"m\"") && sent.contains("\"include_usage\":true"));
+                assert!(sent.contains("# Earlier in this chat (summary)\\n\\nS"));
                 req.respond(tiny_http::Response::from_string(body)).unwrap();
             }
         });
         let vault = env::temp_dir().join(format!("brain-agent-test-{}", std::process::id()));
         fs::create_dir_all(&vault).unwrap();
         let llm = Llm { proxy: Proxy { url, token: None }, model: "m".into(), mcp: None, session: "s".into() };
-        let mut events = vec![];
-        let reply = run_with(&llm, &vault, "save hi", &mut |e| events.push(match e {
-            Event::Delta(t) | Event::Status(t) => t,
-        }))
+        let (mut events, mut records) = (vec![], vec![]);
+        let mut messages = vec![json!({ "role": "user", "content": "save hi" })];
+        let reply = run_with(&llm, &vault, &mut messages, Some("S"), &mut |e| match e {
+            Event::Delta(t) | Event::Status(t) | Event::Notice(t) => events.push(t),
+            Event::Record(v) => records.push(v),
+        })
         .unwrap();
         assert_eq!(reply, "Saved it.");
         assert_eq!(fs::read_to_string(vault.join("inbox/t.md")).unwrap(), "hi");
         assert_eq!(events, ["Write inbox/t.md", "Saved ", "it."]);
+        // Recorded in order: the call with its result, then usage and the answer. `messages` grew by the same.
+        let roles: Vec<&str> = records.iter().map(|r| r["role"].as_str().or(r["type"].as_str()).unwrap()).collect();
+        assert_eq!(roles, ["assistant", "tool", "usage", "assistant"]);
+        assert_eq!(records[2], json!({ "type": "usage", "prompt": 900, "cached": 800 }));
+        assert_eq!(messages.len(), 4);
         fs::remove_dir_all(&vault).unwrap();
     }
 }

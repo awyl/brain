@@ -18,9 +18,11 @@ phone (PWA) ──► brain serve ──► built-in agent in $VAULT_DIR ──�
 | `src/search.rs` | Hybrid search: BM25 full-text + embeddings via aiproxy. |
 | `src/fetch.rs` | `brain fetch`: web page → plain text, fenced as untrusted. |
 | `src/agent.rs` | The built-in agent: tool loop over the vault, LLM calls through aiproxy. |
-| `src/aiproxy.rs` | The aiproxy connection (`AIPROXY_URL`, `AIPROXY_TOKEN`): chat, embeddings, MCP. |
+| `src/aiproxy.rs` | The aiproxy connection (`AIPROXY_URL`, `AIPROXY_TOKEN`): chat, embeddings, MCP, model list. |
+| `src/chats.rs` | Chat transcripts on the server: store, list, rename, delete, and the page's view of them. |
+| `src/turn.rs` | One chat turn: the model's context from the transcript, compaction, retry when the context is too long. |
 | `src/mcp.rs` | `brain mcp`: MCP server for agents in other projects. |
-| `web/` | Chat UI (installable PWA), compiled into the binary. Chat history stays on the device; **New** clears it. |
+| `web/` | Chat UI (installable PWA), compiled into the binary. It only draws chats; they're kept on the server. |
 | `template/` | Starting files for a new vault, compiled into the binary. `AGENTS.md` holds the librarian rules, `_templates/` the note types. |
 
 ## Setup
@@ -60,7 +62,8 @@ Open that on the phone in Safari, then Share → Add to Home Screen. The page sa
 | `BRAIN_TOKEN` | Access token; default is generated into `$VAULT_DIR/.git/brain-token`. |
 | `BRAIN_PUSH` | Backup: after every change the vault is pushed (in the background) to `origin`, or its first remote. No remote: skipped. `BRAIN_PUSH=<remote>` picks one, `BRAIN_PUSH=0` turns it off. Failures are logged, never fatal. |
 | `TIDY_AT` | `HH:MM` local time for the daily job (`serve`/`tunnel`): Tidy if the inbox has items, then Profile if notes changed since the last one. |
-| `BRAIN_MODEL` | LLM model id via aiproxy (required), e.g. `opencode-go/deepseek-v4.1-flash`. |
+| `BRAIN_MODEL` | LLM model id via aiproxy (required), e.g. `opencode-go/deepseek-v4.1-flash`. Runs everything except chat replies, whose model the page picks. |
+| `CHAT_COMPACT_AT` | Prompt tokens above which a chat's oldest turns are summarized (default `128000`). |
 | `AIPROXY_URL` / `AIPROXY_TOKEN` | aiproxy address (default `http://127.0.0.1:8080`) and its bearer token. |
 | `BRAIN_EMBED` | aiproxy embedding model for semantic search, e.g. `embeddings-local/bge-small-en-v1.5`. Unset: full-text only. |
 | `BRAIN_MCP` | aiproxy MCP servers the agent may use, comma-separated, e.g. `searxng,ctx7` (sent as `X-MCP-Servers`, so `name:token` works too). Unset: none. |
@@ -77,8 +80,18 @@ Backup setup, once: create a **private** repo, then `git -C ~/brain remote add o
 - `what coffee do I like?`: the agent searches the vault and answers with a source link.
 - `tidy the inbox`: runs the Tidy workflow now.
 
-Replies stream in live: tool steps (`› Edit me/favorites.md`) and text as they happen, then the final answer.
-The page sends the last 6 turns along with each message, so follow-ups ("and what about…") work. The chat survives reloads; tap **New** to start fresh.
+Replies stream in live, in order: text, tool steps (`› Edit me/favorites.md`), more text, then any notes from the server (lint problems, possible duplicates).
+The model dropdown picks the model for chat replies (aiproxy's list; the first entry is `BRAIN_MODEL`). Tidy, Profile, lint fixes and summaries always use `BRAIN_MODEL`.
+
+### Chats
+
+Chats live on the server, in `$VAULT_DIR/.git/chats/` (`<id>.jsonl` transcript, `<id>.json` title). They are never committed or pushed: anything worth keeping is filed into notes, so losing a chat loses no facts.
+
+- **Chats** lists them, newest first: tap one to resume it, or rename or delete it. **New** starts a fresh one. A chat is named after its first message until renamed.
+- Each turn resends the whole conversation, tool calls and results included, exactly as before, so the provider's prompt cache covers everything but the new message. One aiproxy session per chat (`x-opencode-session: brain-chat-<id>`). The server logs `prompt tokens, cached` per LLM round to check it.
+- **Compaction:** past `CHAT_COMPACT_AT` prompt tokens, or when the provider refuses a request as too long (then it retries once), `BRAIN_MODEL` summarizes the oldest turns. About 20k tokens of the newest messages stay as they are, cut only where a user message starts, so a tool call never loses its result. The summary goes at the end of the system prompt, and a later compaction updates it. That costs one cache miss. The transcript keeps everything, so the page still shows the full chat.
+- If the connection drops mid-reply, the server finishes anyway: reopen the chat to see the rest.
+- `+` captures show in the chat but never go to the model. With `AGENT_CMD`, the external agent gets the last 6 turns as text instead of the full transcript.
 
 Requests run one at a time per vault, via a lock in `.git/brain.lock` that `serve` and cron `ask` share. Anything the agent leaves uncommitted gets an `auto:` commit.
 
@@ -216,6 +229,6 @@ Note: `AGENT_CMD` is split on whitespace, so it can't contain quoted arguments. 
 
 ## Security
 
-`/api/chat` requires `Authorization: Bearer <token>`. The token comes from `BRAIN_TOKEN`, else is generated once into `$VAULT_DIR/.git/brain-token` (mode 600, never committed). Anyone with the token can read and write the vault and run the agent, so treat the `?token=` URL like a password. To rotate it, delete the file and restart.
+Every `/api/` route requires `Authorization: Bearer <token>`. The token comes from `BRAIN_TOKEN`, else is generated once into `$VAULT_DIR/.git/brain-token` (mode 600, never committed). Anyone with the token can read and write the vault and run the agent, so treat the `?token=` URL like a password. To rotate it, delete the file and restart.
 
 See [VISION.md](VISION.md) for the goal and principles, and [BACKLOG.md](BACKLOG.md) for what's next.

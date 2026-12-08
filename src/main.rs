@@ -17,14 +17,17 @@
 //! is streamed to the page: parsed as Claude stream-json (AGENT_FORMAT=claude, the default for AGENT_CMD=claude) or as
 //! plain text. AGENT_CMD=claude runs Claude Code with the isolated setup in DEFAULT_AGENT_CMD.
 //! BRAIN_PUSH=<remote> pushes the vault after every change. TIDY_AT=HH:MM runs the Tidy workflow daily (serve/tunnel).
-//! /api/chat requires the token from BRAIN_TOKEN or $VAULT_DIR/.git/brain-token (generated on first serve).
+//! /api/* requires the token from BRAIN_TOKEN or $VAULT_DIR/.git/brain-token (generated on first serve).
+//! Chats are kept on the server (src/chats.rs), one transcript per chat; the page only draws them.
 
 mod agent;
 mod aiproxy;
+mod chats;
 mod fetch;
 mod lint;
 mod mcp;
 mod search;
+mod turn;
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -45,9 +48,6 @@ const CLAUDE_AGENT_CMD: &[&str] = &[
 
 const TIDY_PROMPT: &str = "Run the Tidy workflow in AGENTS.md.";
 const PROFILE_PROMPT: &str = "Run the Profile workflow in AGENTS.md.";
-/// Follow-up context: how many recent turns the page may send, and how much of each is kept.
-const HISTORY_TURNS: usize = 6;
-const HISTORY_CHARS: usize = 1500;
 
 const TEMPLATE: &[(&str, &str)] = &[
     ("AGENTS.md", include_str!("../template/AGENTS.md")),
@@ -91,7 +91,7 @@ fn main() {
         ["init", dir] => init(Path::new(dir)),
         ["serve"] => serve(),
         ["tunnel"] => tunnel(),
-        ["ask", msg] => ask(&vault_dir(), msg, &mut |_| {}).map(|r| println!("{r}")),
+        ["ask", msg] => ask_prompt(&vault_dir(), msg).map(|r| println!("{r}")),
         ["lint"] => lint_cmd(&vault_dir()),
         ["fetch", url] => fetch::fetch(url).map(|t| println!("{t}")),
         ["mcp"] => mcp::serve(&vault_dir()),
@@ -294,14 +294,14 @@ fn daily(vault: &Path, at: chrono::NaiveTime) {
             eprintln!("tidy: inbox empty, skipped");
         } else {
             eprintln!("tidy: {pending} inbox item(s)");
-            match ask(vault, TIDY_PROMPT, &mut |_| {}) {
+            match ask_prompt(vault, TIDY_PROMPT) {
                 Ok(reply) => eprintln!("tidy: done\n{reply}"),
                 Err(e) => eprintln!("tidy: error: {e}"),
             }
         }
         match profile_stale(vault) {
             Ok(false) => eprintln!("profile: no note changes, skipped"),
-            Ok(true) => match ask(vault, PROFILE_PROMPT, &mut |_| {}) {
+            Ok(true) => match ask_prompt(vault, PROFILE_PROMPT) {
                 Ok(reply) => eprintln!("profile: done\n{reply}"),
                 Err(e) => eprintln!("profile: error: {e}"),
             },
@@ -411,15 +411,46 @@ fn download(url: &str, dest: &Path) -> Result<()> {
 
 fn handle(mut req: tiny_http::Request, cfg: &Config) -> Result<()> {
     let ctype = |v: &str| Header::from_bytes("Content-Type", v).unwrap();
+    let json_reply = |v: Value| Response::from_string(v.to_string()).with_header(ctype("application/json"));
     let path = req.url().split('?').next().unwrap_or("/").to_string();
-    match (req.method(), path.as_str()) {
-        (Method::Get, "/api/questions") => {
-            if !authorized(&req, cfg, "/api/questions") {
-                return Ok(req.respond(Response::empty(401))?);
+    if path.starts_with("/api/") && !authorized(&req, cfg, &path) {
+        return Ok(req.respond(Response::empty(401))?);
+    }
+    // /api/chats/<id>: one chat.
+    if let Some(id) = path.strip_prefix("/api/chats/") {
+        if !chats::valid(id) {
+            return Ok(req.respond(Response::empty(400))?);
+        }
+        let res = match req.method() {
+            Method::Get => chats::load(&cfg.vault, id).map(|e| json!({ "title": chats::title(&cfg.vault, id), "items": chats::display(&e) })),
+            Method::Patch => {
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body)?;
+                let title = serde_json::from_str::<Value>(&body)?["title"].as_str().unwrap_or("").to_string();
+                chats::rename(&cfg.vault, id, &title).map(|_| json!({ "title": title.trim() }))
             }
+            Method::Delete => chats::delete(&cfg.vault, id).map(|_| json!({})),
+            _ => return Ok(req.respond(Response::empty(405))?),
+        };
+        match res {
+            Ok(v) => req.respond(json_reply(v))?,
+            Err(e) => req.respond(json_reply(json!({ "error": e.to_string() })).with_status_code(500))?,
+        }
+        return Ok(());
+    }
+    match (req.method(), path.as_str()) {
+        (Method::Get, "/api/chats") => req.respond(json_reply(json!({ "chats": chats::list(&cfg.vault) })))?,
+        (Method::Get, "/api/questions") => {
             let text = fs::read_to_string(cfg.vault.join("me/questions.md")).unwrap_or_default();
             let body = json!({ "questions": questions(&text) }).to_string();
             req.respond(Response::from_string(body).with_header(ctype("application/json")))?
+        }
+        (Method::Get, "/api/models") => {
+            let (status, body) = match aiproxy::Proxy::from_env().chat_models() {
+                Ok(models) => (200, json!({ "models": models, "default": aiproxy::nonempty("BRAIN_MODEL") })),
+                Err(e) => (502, json!({ "error": e.to_string() })),
+            };
+            req.respond(Response::from_string(body.to_string()).with_status_code(status).with_header(ctype("application/json")))?
         }
         (Method::Get, path) => {
             eprintln!("GET {path}{}", if req.url().contains("token=") { " (with ?token=)" } else { "" });
@@ -430,9 +461,6 @@ fn handle(mut req: tiny_http::Request, cfg: &Config) -> Result<()> {
         }
         (Method::Post, "/api/capture") => {
             // For iOS Shortcuts / scripts: one-shot inbox capture, plain JSON reply (no event stream, no LLM).
-            if !authorized(&req, cfg, "/api/capture") {
-                return Ok(req.respond(Response::empty(401))?);
-            }
             let mut body = String::new();
             req.as_reader().read_to_string(&mut body)?;
             // JSON {"text": …}, or the raw body as text.
@@ -451,14 +479,12 @@ fn handle(mut req: tiny_http::Request, cfg: &Config) -> Result<()> {
             req.respond(Response::from_string(reply.to_string()).with_status_code(status).with_header(ctype("application/json")))?
         }
         (Method::Post, "/api/chat") => {
-            if !authorized(&req, cfg, "/api/chat") {
-                return Ok(req.respond(Response::empty(401))?);
-            }
             let mut body = String::new();
             req.as_reader().read_to_string(&mut body)?;
             let body: Value = serde_json::from_str(&body)?;
             let msg = body["message"].as_str().unwrap_or("").trim().to_string();
-            if msg.is_empty() {
+            let id = body["chat"].as_str().unwrap_or("").to_string();
+            if msg.is_empty() || !chats::valid(&id) {
                 return Ok(req.respond(Response::empty(400))?);
             }
             eprintln!("POST /api/chat 200");
@@ -471,16 +497,52 @@ fn handle(mut req: tiny_http::Request, cfg: &Config) -> Result<()> {
                 let data = format!("data: {ev}\n\n");
                 let _ = write!(w, "{:x}\r\n{data}\r\n", data.len()).and_then(|_| w.flush());
             };
-            let reply = match (msg.strip_prefix('+'), msg.strip_prefix('?')) {
-                (Some(text), _) => capture(&cfg.vault, text.trim()),
-                (_, Some(q)) => search_cmd(&cfg.vault, q.trim(), true),
-                _ => ask(&cfg.vault, &with_history(&msg, &body["history"]), &mut |ev| send(match ev {
-                    Event::Delta(t) => json!({ "type": "delta", "text": t }),
-                    Event::Status(t) => json!({ "type": "status", "text": t }),
-                })),
+            // Every event goes live to the page; records and notices are also stored in the chat's transcript.
+            let vault = &cfg.vault;
+            let mut on = |ev: Event| {
+                let store = |v: &Value| {
+                    if let Err(e) = chats::append(vault, &id, v) {
+                        eprintln!("chat {id}: not saved: {e}");
+                    }
+                };
+                match ev {
+                    Event::Delta(t) => send(json!({ "type": "delta", "text": t })),
+                    Event::Status(t) => send(json!({ "type": "status", "text": t })),
+                    Event::Notice(t) => {
+                        store(&json!({ "type": "notice", "text": t }));
+                        send(json!({ "type": "notice", "text": t }));
+                    }
+                    Event::Record(v) => store(&v),
+                }
+            };
+            let model = body["model"].as_str().filter(|m| !m.is_empty());
+            let res = match (msg.strip_prefix('+'), msg.strip_prefix('?')) {
+                // Captures are shown in the chat but never sent to the model.
+                (Some(text), _) => capture(vault, text.trim()).map(|saved| {
+                    on(Event::Record(json!({ "type": "aside", "user": msg, "reply": saved })));
+                    on(Event::Delta(saved));
+                }),
+                (_, Some(q)) => search_cmd(vault, q.trim(), true).map(|found| {
+                    on(Event::Record(json!({ "role": "user", "content": msg })));
+                    on(Event::Record(json!({ "role": "assistant", "content": found })));
+                    on(Event::Delta(found));
+                }),
+                _ => ask(vault, &mut on, |on| {
+                    on(Event::Record(json!({ "role": "user", "content": msg })));
+                    if agent_cmd().is_none() {
+                        return turn::run(vault, &id, model, on);
+                    }
+                    let prompt = turn::flatten(&turn::context(&chats::load(vault, &id)?).messages);
+                    let reply = run_agent(vault, &prompt, model, on)?;
+                    on(Event::Record(json!({ "role": "assistant", "content": reply })));
+                    Ok(reply)
+                })
+                .map(|_| ()),
+            };
+            if let Err(e) = res {
+                on(Event::Notice(format!("Error: {e}")));
             }
-            .unwrap_or_else(|e| format!("Error: {e}"));
-            send(json!({ "type": "done", "reply": reply }));
+            send(json!({ "type": "done" }));
             let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());
         }
         _ => req.respond(Response::empty(404))?,
@@ -549,38 +611,37 @@ fn capture(vault: &Path, text: &str) -> Result<String> {
     Ok(format!("Saved to inbox/{name}"))
 }
 
-/// Progress from a running agent.
+/// Progress from a running agent: what the page shows live, and what a chat transcript stores.
 enum Event {
     /// A piece of reply text.
     Delta(String),
     /// A tool step, e.g. "Edit me/favorites.md".
     Status(String),
+    /// A server note after the reply (lint problems left, possible duplicates, an error): shown and stored.
+    Notice(String),
+    /// A transcript entry (chats.rs): a message as sent to the model, or token usage. Stored, not shown.
+    Record(Value),
 }
 
-/// Prefix the message with recent turns from the page, so follow-ups ("and what about…") work with any agent.
-fn with_history(msg: &str, history: &Value) -> String {
-    let turns = history.as_array().map(Vec::as_slice).unwrap_or_default();
-    let turns = &turns[turns.len().saturating_sub(HISTORY_TURNS)..];
-    if turns.is_empty() {
-        return msg.to_string();
-    }
-    let mut p = String::from("Recent conversation, for context only:\n");
-    for t in turns {
-        let who = if t["role"] == "assistant" { "Assistant" } else { "User" };
-        let text: String = t["text"].as_str().unwrap_or("").chars().take(HISTORY_CHARS).collect();
-        p += &format!("{who}: {text}\n");
-    }
-    p + "\nCurrent message:\n" + msg
+/// `ask` for a single prompt (`brain ask`, Tidy, Profile): the built-in agent or AGENT_CMD, on BRAIN_MODEL.
+fn ask_prompt(vault: &Path, prompt: &str) -> Result<String> {
+    ask(vault, &mut |_| {}, |on| run_agent(vault, prompt, None, on))
 }
 
-/// Run the agent, check what it changed, give it one round to fix problems, then commit and push.
-fn ask(vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<String> {
+/// Run `work` (an agent run) under the vault lock, check what it changed, give the agent one round to fix
+/// problems (on BRAIN_MODEL), then commit and push. Returns the reply plus any notices.
+fn ask(vault: &Path, on: &mut dyn FnMut(Event), work: impl FnOnce(&mut dyn FnMut(Event)) -> Result<String>) -> Result<String> {
     let _lock = lock(vault)?;
     let before = git_out(vault, &["rev-parse", "HEAD"])?;
-    let mut reply = match run_agent(vault, prompt, on) {
-        Ok(r) => r,
-        Err(e) => e.to_string(),
+    let mut reply = String::new();
+    let notice = |reply: &mut String, on: &mut dyn FnMut(Event), text: String| {
+        on(Event::Notice(text.clone()));
+        *reply = if reply.is_empty() { text } else { format!("{reply}\n\n{text}") };
     };
+    match work(on) {
+        Ok(r) => reply = r,
+        Err(e) => notice(&mut reply, on, e.to_string()),
+    }
 
     let problems = check_changed(vault, &before)?;
     if !problems.is_empty() {
@@ -591,12 +652,12 @@ fn ask(vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<String> 
             problems.join("\n")
         );
         // Only tool steps from the fix round reach the page; the user's reply stays the original one.
-        if let Err(e) = run_agent(vault, &fix, &mut |ev| if let Event::Status(_) = ev { on(ev) }) {
+        if let Err(e) = run_agent(vault, &fix, None, &mut |ev| if let Event::Status(_) = ev { on(ev) }) {
             eprintln!("lint fix round failed: {e}");
         }
         let left = check_changed(vault, &before)?;
         if !left.is_empty() {
-            reply += &format!("\n\n⚠ {} structure problem(s) left:\n{}", left.len(), left.join("\n"));
+            notice(&mut reply, on, format!("⚠ {} structure problem(s) left:\n{}", left.len(), left.join("\n")));
         }
     }
     // Refresh vectors for what changed, so the duplicate check below sees them too.
@@ -609,7 +670,7 @@ fn ask(vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<String> 
     let dups = lint::Vault::load(vault).duplicates(Some(&changed_paths(vault, &before)?));
     if !dups.is_empty() {
         let list: Vec<String> = dups.iter().map(|i| format!("[[{}]] ↔ {}", i.path.trim_start_matches("notes/").trim_end_matches(".md"), i.msg.trim_start_matches("possible duplicate of "))).collect();
-        reply += &format!("\n\nPossibly the same thing (say \"merge them\" if so):\n{}", list.join("\n"));
+        notice(&mut reply, on, format!("Possibly the same thing (say \"merge them\" if so):\n{}", list.join("\n")));
     }
 
     // Safety net: never leave agent edits uncommitted.
@@ -638,9 +699,10 @@ fn check_changed(vault: &Path, before: &str) -> Result<Vec<String>> {
 }
 
 /// Run the agent (built in, or AGENT_CMD with the prompt on stdin) in the vault and stream its progress. Caller holds the lock.
-fn run_agent(vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<String> {
-    let Some(custom) = env::var("AGENT_CMD").ok().filter(|c| !c.trim().is_empty()) else {
-        return agent::run(vault, prompt, on);
+/// `model` applies to the built-in agent only; AGENT_CMD picks its own.
+fn run_agent(vault: &Path, prompt: &str, model: Option<&str>, on: &mut dyn FnMut(Event)) -> Result<String> {
+    let Some(custom) = agent_cmd() else {
+        return agent::run(vault, prompt, model, on);
     };
     let claude = match env::var("AGENT_FORMAT") {
         Ok(f) => f == "claude",
@@ -707,6 +769,10 @@ fn run_agent(vault: &Path, prompt: &str, on: &mut dyn FnMut(Event)) -> Result<St
     } else {
         Err(format!("Agent failed ({status}):\n{}", stderr.trim()).into())
     }
+}
+
+fn agent_cmd() -> Option<String> {
+    env::var("AGENT_CMD").ok().filter(|c| !c.trim().is_empty())
 }
 
 /// "Edit me/favorites.md", "Bash git commit -m …": tool name plus its most telling argument.

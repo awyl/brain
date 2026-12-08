@@ -17,51 +17,58 @@
   * { box-sizing:border-box; }
   body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--fg);
          font:16px/1.45 -apple-system, system-ui, sans-serif; }
-  #log { flex:1; overflow-y:auto; padding:calc(env(safe-area-inset-top) + 12px) 16px 12px; }
+  header { display:flex; gap:8px; align-items:center; padding:calc(env(safe-area-inset-top) + 8px) 16px 8px; border-bottom:1px solid var(--line); }
+  #title { flex:1; text-align:center; color:var(--muted); font-size:14px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  #log, #panel { flex:1; overflow-y:auto; padding:12px 16px; }
   .msg { max-width:85%; margin:6px 0; padding:8px 12px; border-radius:14px; white-space:pre-wrap; word-wrap:break-word; }
   .me { margin-left:auto; background:var(--me); }
   .bot { background:var(--bot); border:1px solid var(--line); }
-  .steps { color:var(--muted); font-size:13px; }
-  .steps:empty { display:none; }
+  .bot > * + * { margin-top:6px; }
+  .step { color:var(--muted); font-size:13px; }
+  .notice { color:var(--muted); border-top:1px solid var(--line); padding-top:6px; }
   .live { color:var(--muted); }
   .hint { color:var(--muted); font-size:13px; text-align:center; margin:8px 0 16px; }
+  .row { display:flex; gap:6px; margin:6px 0; }
+  .row .open { flex:1; text-align:left; color:var(--fg); padding:8px 10px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .row .open.current { border-color:var(--muted); }
   form { display:flex; gap:8px; padding:8px 16px calc(env(safe-area-inset-bottom) + 8px); border-top:1px solid var(--line); }
   textarea { flex:1; resize:none; font:inherit; padding:8px 12px; border-radius:12px; border:1px solid var(--line);
              background:var(--bot); color:var(--fg); max-height:40vh; }
   button { font:inherit; padding:0 16px; border:0; border-radius:12px; background:var(--fg); color:var(--bg); }
+  header button { padding:6px 12px; }
   button:disabled { opacity:.4; }
   button.secondary { padding:0 12px; background:transparent; color:var(--muted); border:1px solid var(--line); }
+  header button.secondary { padding:6px 12px; }
+  select.secondary { font:inherit; max-width:7em; padding:0 8px; border-radius:12px; background:transparent; color:var(--muted); border:1px solid var(--line); }
   button.q { display:block; width:100%; margin-top:6px; padding:6px 10px; text-align:left; color:var(--fg); }
+  [hidden] { display:none !important; }
 </style>
 </head>
 <body>
+<header>
+  <button type="button" id="c" class="secondary" title="Your chats">Chats</button>
+  <span id="title"></span>
+  <button type="button" id="n" class="secondary" title="Start a new chat">New</button>
+</header>
+<div id="panel" hidden></div>
 <div id="log"><p class="hint">Ask or tell anything. Start with <b>+</b> to dump straight to the inbox.</p></div>
 <form id="f">
-  <button type="button" id="n" class="secondary" title="Start a new chat (clears context)">New</button>
   <button type="button" id="q" class="secondary" title="Open questions about you">Q</button>
+  <select id="m" class="secondary" title="Model for this chat"><option value="">default</option></select>
   <textarea id="t" rows="1" placeholder="Message" autofocus></textarea>
   <button id="b">Send</button>
 </form>
 <script>
-const log = document.getElementById('log'), t = document.getElementById('t'), b = document.getElementById('b');
+const $ = id => document.getElementById(id);
+const log = $('log'), t = $('t'), b = $('b'), m = $('m'), panel = $('panel'), title = $('title');
+const local = { get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+                set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
 // Token: from ?token= once (then hidden from the URL), remembered on this device.
 // Kept in memory too, so it still works when storage is blocked (private tab, in-app browser).
 let memToken = '';
-const store = { get: () => { try { return localStorage.getItem('token') || memToken; } catch { return memToken; } },
-                set: v => { memToken = v; try { localStorage.setItem('token', v); } catch {} } };
+const store = { get: () => local.get('token') || memToken, set: v => { memToken = v; local.set('token', v); } };
 const urlToken = new URLSearchParams(location.search).get('token');
 if (urlToken) { store.set(urlToken); history.replaceState(null, '', location.pathname); }
-// Chat log, kept on this device across reloads. The last 6 non-capture turns go with each message as context.
-let chat = [];
-try { chat = JSON.parse(localStorage.getItem('chat') || '[]'); } catch {}
-const save = () => { try { localStorage.setItem('chat', JSON.stringify(chat.slice(-100))); } catch {} };
-const turns = () => chat.filter(m => !m.capture).slice(-6).map(({ role, text }) => ({ role, text }));
-for (const m of chat) add(m.text, m.role === 'user' ? 'me' : 'bot');
-document.getElementById('n').addEventListener('click', () => {
-  chat = []; save();
-  log.querySelectorAll('.msg').forEach(m => m.remove());
-  t.focus();
-});
 // fetch with the token; on 401 asks for it once and retries.
 async function api(path, opts = {}) {
   const go = () => fetch(path, { ...opts, headers:{ ...opts.headers, 'Authorization':'Bearer ' + store.get() } });
@@ -73,11 +80,97 @@ async function api(path, opts = {}) {
   }
   return r;
 }
-const send = message => api('api/chat', { method:'POST', headers:{ 'Content-Type':'application/json' },
-  body:JSON.stringify({ message, history: turns() }) });
 const failed = r => new Error(r.status === 401 ? 'Unauthorized: wrong or missing token.' : `Error ${r.status}`);
-// Open questions from the profile: tap one to start an answer. Not kept in the chat log.
-document.getElementById('q').addEventListener('click', async () => {
+const jsonBody = (method, v) => ({ method, headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(v) });
+
+// The chat lives on the server; this device only remembers which one is open.
+let chatId = local.get('chatId');
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+// Timeline: a user bubble, then one bot bubble per reply holding text, steps and notices in the order they happened.
+let bubble = null;
+function add(text, cls) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls; d.textContent = text;
+  log.appendChild(d); log.scrollTop = log.scrollHeight;
+  return d;
+}
+function item(kind, text, live = false) {
+  if (kind === 'user') { add(text, 'me'); bubble = null; return; }
+  if (!bubble) bubble = add('', 'bot');
+  bubble.querySelector('.live')?.remove();
+  const last = bubble.lastElementChild;
+  // Live text arrives in pieces: they join the block they belong to until a step comes between.
+  if (live && kind === 'text' && last?.className === 'text') last.textContent += text;
+  else {
+    const d = bubble.appendChild(document.createElement('div'));
+    d.className = kind; d.textContent = kind === 'step' ? '› ' + text : text;
+  }
+  log.scrollTop = log.scrollHeight;
+}
+function clear() { log.querySelectorAll('.msg').forEach(d => d.remove()); bubble = null; }
+
+async function openChat(id) {
+  chatId = id; local.set('chatId', id); clear(); title.textContent = '';
+  panel.hidden = true; log.hidden = false;
+  try {
+    const r = await api('api/chats/' + id);
+    if (!r.ok) throw failed(r);
+    const d = await r.json();
+    title.textContent = d.title;
+    for (const i of d.items) item(i.kind, i.text);
+  } catch (err) { add(err.message, 'bot'); }
+}
+function newChat() { openChat(newId()); t.focus(); }
+$('n').addEventListener('click', newChat);
+chatId ? openChat(chatId) : newChat();
+
+// Chat list: tap to resume; rename and delete per row.
+$('c').addEventListener('click', async () => {
+  if (!panel.hidden) { panel.hidden = true; log.hidden = false; return; }
+  panel.replaceChildren(); panel.hidden = false; log.hidden = true;
+  try {
+    const r = await api('api/chats');
+    if (!r.ok) throw failed(r);
+    const { chats } = await r.json();
+    if (!chats.length) panel.textContent = 'No chats yet.';
+    for (const c of chats) {
+      const row = panel.appendChild(document.createElement('div')); row.className = 'row';
+      const btn = (label, cls, fn) => { const x = row.appendChild(document.createElement('button'));
+        x.type = 'button'; x.className = 'secondary ' + cls; x.textContent = label; x.onclick = fn; return x; };
+      const open = btn(c.title || 'Untitled', 'open' + (c.id === chatId ? ' current' : ''), () => openChat(c.id));
+      open.title = new Date(c.updated * 1000).toLocaleString();
+      btn('Rename', '', async () => {
+        const name = prompt('Chat name:', c.title);
+        if (name === null) return;
+        const r = await api('api/chats/' + c.id, jsonBody('PATCH', { title:name }));
+        if (!r.ok) return alert(failed(r).message);
+        c.title = (await r.json()).title; open.textContent = c.title || 'Untitled';
+        if (c.id === chatId) title.textContent = c.title;
+      });
+      btn('Delete', '', async () => {
+        if (!confirm(`Delete "${c.title || 'Untitled'}"?`)) return;
+        const r = await api('api/chats/' + c.id, { method:'DELETE' });
+        if (!r.ok) return alert(failed(r).message);
+        row.remove();
+        if (c.id === chatId) { chatId = newId(); local.set('chatId', chatId); clear(); title.textContent = ''; }
+      });
+    }
+  } catch (err) { panel.textContent = err.message; }
+});
+
+// Model for chat replies, remembered on this device; empty = the server's BRAIN_MODEL. The list fills in after load.
+m.onchange = () => local.set('model', m.value);
+api('api/models').then(r => r.ok ? r.json() : null).then(d => {
+  if (!d) return;
+  if (d.default) m.options[0].textContent = d.default.split('/').pop();
+  for (const id of d.models) m.add(new Option(id.split('/').pop(), id));
+  m.value = local.get('model') || '';
+  if (m.selectedIndex < 0) m.value = '';
+}).catch(() => {});
+
+// Open questions from the profile: tap one to start an answer. Not part of the chat.
+$('q').addEventListener('click', async () => {
   const d = add('…', 'bot');
   try {
     const r = await api('api/questions');
@@ -90,29 +183,26 @@ document.getElementById('q').addEventListener('click', async () => {
       btn.onclick = () => { t.value = `Q: ${q} A: `; t.focus(); };
     }
   } catch (err) { d.textContent = err.message; }
-  log.scrollTop = log.scrollHeight;
+  bubble = null; log.scrollTop = log.scrollHeight;
 });
-function add(text, cls) {
-  const d = document.createElement('div');
-  d.className = 'msg ' + cls; d.textContent = text;
-  log.appendChild(d); log.scrollTop = log.scrollHeight;
-  return d;
-}
-document.getElementById('f').addEventListener('submit', async e => {
+
+$('f').addEventListener('submit', async e => {
   e.preventDefault();
   const message = t.value.trim();
   if (!message) return;
-  add(message, 'me'); t.value = ''; b.disabled = true;
-  const pending = add('', 'bot');
-  const steps = pending.appendChild(document.createElement('div')); steps.className = 'steps';
-  const text = pending.appendChild(document.createElement('div')); text.className = 'live'; text.textContent = '…';
+  panel.hidden = true; log.hidden = false;
+  item('user', message); t.value = ''; b.disabled = true;
+  if (!title.textContent) title.textContent = message.split('\n')[0].slice(0, 60);
+  bubble = add('', 'bot');
+  bubble.appendChild(document.createElement('div')).className = 'live';
+  bubble.lastChild.textContent = '…';
   try {
-    const r = await send(message);
+    const r = await api('api/chat', jsonBody('POST', { message, chat: chatId, model: m.value }));
     if (!r.ok) throw failed(r);
-    // Server-sent events: delta (live text), status (tool step), done (final reply).
+    // Server-sent events: delta (reply text), status (tool step), notice (server note), done.
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = '', live = '', reply = null;
-    while (reply === null) {
+    let buf = '', finished = false;
+    while (!finished) {
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream:true });
@@ -121,19 +211,16 @@ document.getElementById('f').addEventListener('submit', async e => {
         const line = buf.slice(0, i); buf = buf.slice(i + 2);
         if (!line.startsWith('data: ')) continue;
         const ev = JSON.parse(line.slice(6));
-        if (ev.type === 'delta') { live += ev.text; text.textContent = live; }
-        else if (ev.type === 'status') { steps.textContent += (steps.textContent ? '\n' : '') + '› ' + ev.text; }
-        else if (ev.type === 'done') reply = ev.reply;
+        if (ev.type === 'delta') item('text', ev.text, true);
+        else if (ev.type === 'status') item('step', ev.text);
+        else if (ev.type === 'notice') item('notice', ev.text);
+        else if (ev.type === 'done') finished = true;
       }
-      log.scrollTop = log.scrollHeight;
     }
-    if (reply === null) throw new Error('Connection closed before the reply finished.');
-    text.className = ''; text.textContent = reply;
-    const capture = message.startsWith('+');
-    chat.push({ role:'user', text:message, capture }, { role:'assistant', text:reply, capture }); save();
-  } catch (err) {
-    text.className = ''; text.textContent = err.message;
-  }
+    // The server keeps going without us; reopening the chat shows the rest.
+    if (!finished) item('notice', 'Connection lost. The reply is still being saved: reopen this chat from Chats to see it.');
+  } catch (err) { item('notice', err.message); }
+  bubble?.querySelector('.live')?.remove();
   b.disabled = false; log.scrollTop = log.scrollHeight;
 });
 // Enter sends on desktop; Shift+Enter for newline.
