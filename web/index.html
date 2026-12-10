@@ -31,8 +31,10 @@
   .row { display:flex; gap:6px; margin:6px 0; }
   .row .open { flex:1; text-align:left; color:var(--fg); padding:8px 10px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
   .row .open.current { border-color:var(--muted); }
-  form { display:flex; gap:8px; padding:8px 16px calc(env(safe-area-inset-bottom) + 8px); border-top:1px solid var(--line); }
-  textarea { flex:1; resize:none; font:inherit; padding:8px 12px; border-radius:12px; border:1px solid var(--line);
+  form { display:flex; flex-wrap:wrap; gap:8px; padding:8px 16px calc(env(safe-area-inset-bottom) + 8px); border-top:1px solid var(--line); }
+  form > button, form > select { min-height:36px; }
+  #b { margin-left:auto; }
+  textarea { flex:1 1 100%; order:-1; resize:none; font:inherit; padding:8px 12px; border-radius:12px; border:1px solid var(--line);
              background:var(--bot); color:var(--fg); max-height:40vh; }
   button { font:inherit; padding:0 16px; border:0; border-radius:12px; background:var(--fg); color:var(--bg); }
   header button { padding:6px 12px; }
@@ -55,7 +57,7 @@
 <form id="f">
   <button type="button" id="q" class="secondary" title="Open questions about you">Q</button>
   <select id="m" class="secondary" title="Model for this chat"><option value="">default</option></select>
-  <textarea id="t" rows="1" placeholder="Message" autofocus></textarea>
+  <textarea id="t" rows="3" placeholder="Message" autofocus></textarea>
   <button id="b">Send</button>
 </form>
 <script>
@@ -215,7 +217,7 @@ $('q').addEventListener('click', async () => {
     for (const q of questions) {
       const btn = d.appendChild(document.createElement('button'));
       btn.type = 'button'; btn.className = 'secondary q'; btn.textContent = q;
-      btn.onclick = () => { t.value = `Q: ${q} A: `; t.focus(); };
+      btn.onclick = () => { t.value = `Q: ${q} A: `; grow(); t.focus(); };
     }
   } catch (err) { d.textContent = err.message; }
   bubble = null; log.scrollTop = log.scrollHeight;
@@ -226,7 +228,7 @@ $('f').addEventListener('submit', async e => {
   const message = t.value.trim();
   if (!message) return;
   panel.hidden = true; log.hidden = false;
-  item('user', message); t.value = ''; b.disabled = true;
+  item('user', message); t.value = ''; grow(); b.disabled = true;
   if (!title.textContent) title.textContent = message.split('\n')[0].slice(0, 60);
   bubble = add('', 'bot');
   bubble.appendChild(document.createElement('div')).className = 'live';
@@ -259,6 +261,9 @@ $('f').addEventListener('submit', async e => {
   bubble?.querySelector('.live')?.remove();
   b.disabled = false; log.scrollTop = log.scrollHeight;
 });
+// Grows with the text from 3 rows up to max-height, then scrolls.
+function grow() { t.style.height = 'auto'; t.style.height = t.scrollHeight + 2 + 'px'; }
+t.addEventListener('input', grow);
 // Enter sends on desktop; Shift+Enter for newline.
 t.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) { e.preventDefault(); b.click(); }
