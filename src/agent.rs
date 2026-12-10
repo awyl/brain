@@ -162,9 +162,14 @@ pub fn summarize(llm: &Llm, previous: Option<&str>, text: &str) -> Result<String
         prompt += &format!("\n\n# Previous summary (update it)\n\n{p}");
     }
     prompt += &format!("\n\n# Conversation\n\n{text}");
+    complete(llm, &prompt)
+}
+
+/// One prompt, one answer, no tools.
+pub fn complete(llm: &Llm, prompt: &str) -> Result<String> {
     let body = json!({ "model": llm.model, "messages": [{ "role": "user", "content": prompt }], "stream": true });
-    let (summary, ..) = stream(llm.post("/v1/chat/completions", &body)?, &mut |_| {})?;
-    Ok(summary.trim().to_string())
+    let (text, ..) = stream(llm.post("/v1/chat/completions", &body)?, &mut |_| {})?;
+    Ok(text.trim().to_string())
 }
 
 /// AGENTS.md is the librarian's rulebook; _meta/rules.md holds the owner's own additions.
@@ -176,7 +181,7 @@ fn system_prompt(vault: &Path) -> String {
          calls at once, or one `batch` call. Today is {}.",
         read("AGENTS.md"),
         read("_meta/rules.md"),
-        chrono::Local::now().format("%Y-%m-%d"),
+        chrono::Local::now().format("%Y-%m-%d (%A)"),
     )
 }
 
@@ -246,6 +251,14 @@ fn local_tools() -> Vec<Value> {
             &["argv"],
         ),
         tool(
+            "remind",
+            "Set a reminder: a notification on the owner's phone at `at`, local time as \"YYYY-MM-DD HH:MM\". \
+             For a relative time (\"in 2 hours\") run `date` first. `text` is what the notification says.",
+            json!({ "at": s, "text": s }),
+            &["at", "text"],
+        ),
+        tool("reminders", "List pending reminders. With `cancel` (an id from the list), cancel that one first.", json!({ "cancel": s }), &[]),
+        tool(
             "batch",
             "Run several tool calls in one step, in order, e.g. [{\"tool\": \"read\", \"args\": {\"path\": \"me/work.md\"}}, \
              {\"tool\": \"run\", \"args\": {\"argv\": [\"brain\", \"search\", \"coffee\"]}}]. Any tool except batch. Returns each result, numbered.",
@@ -258,7 +271,7 @@ fn local_tools() -> Vec<Value> {
 
 /// A local tool's result, or None if `name` isn't local (then it's an MCP tool).
 fn local(vault: &Path, name: &str, args: &Value) -> Option<Result<String>> {
-    ["read", "write", "edit", "run"].contains(&name).then(|| local_tool(vault, name, args))
+    ["read", "write", "edit", "run", "remind", "reminders"].contains(&name).then(|| local_tool(vault, name, args))
 }
 
 fn local_tool(vault: &Path, name: &str, args: &Value) -> Result<String> {
@@ -295,6 +308,8 @@ fn local_tool(vault: &Path, name: &str, args: &Value) -> Result<String> {
                 }
                 Ok(s)
             }
+            "remind" => crate::reminders::add(vault, arg("at")?, arg("text")?, chrono::Local::now()),
+            "reminders" => crate::reminders::list(vault, args["cancel"].as_str().filter(|c| !c.is_empty())),
             _ => unreachable!(),
         }
 }
@@ -334,7 +349,7 @@ fn allowed(argv: &[String]) -> Result<()> {
 pub(crate) fn summary(name: &str, args: &Value) -> String {
     let arg = match &args["argv"] {
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
-        _ => args["path"].as_str().or(args["query"].as_str()).unwrap_or("").to_string(),
+        _ => args["path"].as_str().or(args["query"].as_str()).or(args["text"].as_str()).unwrap_or("").to_string(),
     };
     let arg: String = arg.lines().next().unwrap_or("").chars().take(80).collect();
     let mut name = name.to_string();

@@ -23,6 +23,8 @@ const SUMMARY_TOOL_CHARS: usize = 2_000;
 /// For AGENT_CMD, which gets one prompt: how many recent turns go along, and how much of each.
 const HISTORY_TURNS: usize = 6;
 const HISTORY_CHARS: usize = 1500;
+/// How much of the chat's start the title is made from.
+const TITLE_START_CHARS: usize = 3_000;
 
 /// What the model sees of a chat.
 pub struct Context {
@@ -142,6 +144,27 @@ pub fn run(vault: &Path, id: &str, model: Option<&str>, on: &mut dyn FnMut(Event
     }
 }
 
+/// Name chat `id` from how it started, with BRAIN_MODEL, and store the name. Returns it.
+pub fn name(vault: &Path, id: &str) -> Result<String> {
+    let llm = Llm { session: format!("brain-chat-{id}-compact"), ..Llm::from_env()? };
+    let start: String = as_text(&context(&chats::load(vault, id)?).messages).chars().take(TITLE_START_CHARS).collect();
+    let reply = agent::complete(&llm, &format!("Give this chat a short title, at most 6 words, in the language of the chat. Reply with the title only.\n\n{start}"))?;
+    let title = clean_title(&reply);
+    if title.is_empty() {
+        return Err("empty title".into());
+    }
+    chats::rename(vault, id, &title)?;
+    Ok(title)
+}
+
+/// First line, without quotes, markdown or a trailing period.
+fn clean_title(reply: &str) -> String {
+    let line = reply.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let trim = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || "\"'`*#.".contains(c)).to_string();
+    let line = trim(line);
+    trim(line.strip_prefix("Title:").unwrap_or(&line))
+}
+
 /// For AGENT_CMD, which gets one prompt: the last message, prefixed with the recent turns before it.
 pub fn flatten(messages: &[Value]) -> String {
     let texts: Vec<&Value> = messages.iter().filter(|m| ["user", "assistant"].contains(&m["role"].as_str().unwrap_or("")) && m["content"].as_str().is_some_and(|c| !c.is_empty())).collect();
@@ -209,6 +232,12 @@ mod tests {
         assert!(overflow("LLM error: {\"message\":\"This model's maximum context length is 128000 tokens\"}"));
         assert!(overflow("aiproxy /v1/chat/completions: 400: prompt is too long"));
         assert!(!overflow("aiproxy: 401 unauthorized"));
+    }
+
+    #[test]
+    fn titles_are_cleaned() {
+        assert_eq!(clean_title("\n\"Trip to Kyoto.\"\nextra"), "Trip to Kyoto");
+        assert_eq!(clean_title("**Title: Fixing the cache**"), "Fixing the cache");
     }
 
     #[test]

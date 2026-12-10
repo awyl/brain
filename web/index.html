@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#f6f5f2">
-<link rel="manifest" href="manifest.webmanifest">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" href="icon.svg">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>Brain</title>
@@ -129,11 +129,12 @@ chatId ? openChat(chatId) : newChat();
 $('c').addEventListener('click', async () => {
   if (!panel.hidden) { panel.hidden = true; log.hidden = false; return; }
   panel.replaceChildren(); panel.hidden = false; log.hidden = true;
+  pushButton();
   try {
     const r = await api('api/chats');
     if (!r.ok) throw failed(r);
     const { chats } = await r.json();
-    if (!chats.length) panel.textContent = 'No chats yet.';
+    if (!chats.length) panel.appendChild(document.createElement('p')).textContent = 'No chats yet.';
     for (const c of chats) {
       const row = panel.appendChild(document.createElement('div')); row.className = 'row';
       const btn = (label, cls, fn) => { const x = row.appendChild(document.createElement('button'));
@@ -158,6 +159,40 @@ $('c').addEventListener('click', async () => {
     }
   } catch (err) { panel.textContent = err.message; }
 });
+
+// Reminders arrive as Web Push. iPhone: only once the app is on the home screen (Share, Add to Home Screen).
+let swError = isSecureContext ? 'this browser has no service workers' : 'page is not https';
+const sw = 'serviceWorker' in navigator
+  ? navigator.serviceWorker.register('sw.js').catch(err => { swError = err.message; return null; }) : Promise.resolve(null);
+const pushKey = async () => {
+  const r = await api('api/push/key');
+  if (!r.ok) throw failed(r);
+  const b = atob((await r.json()).key.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(b, c => c.charCodeAt(0));
+};
+const saveSub = async sub => { const r = await api('api/push/subscribe', jsonBody('POST', sub)); if (!r.ok) throw failed(r); };
+// Already on: make sure the server still has this device (no-op if it does).
+sw.then(reg => reg?.pushManager?.getSubscription()).then(sub => sub && saveSub(sub)).catch(() => {});
+// Top of the Chats panel, until notifications are on.
+async function pushButton() {
+  const reg = await sw;
+  if (!reg?.pushManager) {
+    panel.insertBefore(document.createElement('p'), panel.firstChild).textContent = reg
+      ? 'Notifications: on iPhone, open brain from the home screen (Share, Add to Home Screen).'
+      : 'Notifications: no service worker: ' + swError;
+    return;
+  }
+  if (await reg.pushManager.getSubscription()) return;
+  const x = panel.insertBefore(document.createElement('button'), panel.firstChild);
+  x.type = 'button'; x.className = 'secondary q'; x.textContent = 'Turn on notifications (reminders)';
+  x.onclick = async () => {
+    try {
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey: await pushKey() });
+      await saveSub(sub);
+      x.remove();
+    } catch (err) { x.textContent = 'Notifications: ' + err.message; }
+  };
+}
 
 // Model for chat replies, remembered on this device; empty = the server's BRAIN_MODEL. The list fills in after load.
 m.onchange = () => local.set('model', m.value);
@@ -199,7 +234,7 @@ $('f').addEventListener('submit', async e => {
   try {
     const r = await api('api/chat', jsonBody('POST', { message, chat: chatId, model: m.value }));
     if (!r.ok) throw failed(r);
-    // Server-sent events: delta (reply text), status (tool step), notice (server note), done.
+    // Server-sent events: delta (reply text), status (tool step), notice (server note), title (chat named), done.
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = '', finished = false;
     while (!finished) {
@@ -214,6 +249,7 @@ $('f').addEventListener('submit', async e => {
         if (ev.type === 'delta') item('text', ev.text, true);
         else if (ev.type === 'status') item('step', ev.text);
         else if (ev.type === 'notice') item('notice', ev.text);
+        else if (ev.type === 'title') title.textContent = ev.text;
         else if (ev.type === 'done') finished = true;
       }
     }

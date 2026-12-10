@@ -26,6 +26,8 @@ mod chats;
 mod fetch;
 mod lint;
 mod mcp;
+mod push;
+mod reminders;
 mod search;
 mod turn;
 
@@ -81,6 +83,7 @@ const WEB: &[(&str, &str, &[u8])] = &[
     ("/manifest.webmanifest", "application/manifest+json", include_bytes!("../web/manifest.webmanifest")),
     ("/icon.svg", "image/svg+xml", include_bytes!("../web/icon.svg")),
     ("/apple-touch-icon.png", "image/png", include_bytes!("../web/apple-touch-icon.png")),
+    ("/sw.js", "text/javascript", include_bytes!("../web/sw.js")),
 ];
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -265,6 +268,8 @@ fn run(server: Server, cfg: Config) {
             Err(e) => eprintln!("search index unavailable (full-text only): {e}"),
         });
     }
+    let vault = cfg.vault.clone();
+    thread::spawn(move || reminders::watch(&vault));
     let cfg = std::sync::Arc::new(cfg);
     for req in server.incoming_requests() {
         let cfg = cfg.clone();
@@ -452,6 +457,26 @@ fn handle(mut req: tiny_http::Request, cfg: &Config) -> Result<()> {
             };
             req.respond(Response::from_string(body.to_string()).with_status_code(status).with_header(ctype("application/json")))?
         }
+        (Method::Get, "/api/push/key") => match push::public_key(&cfg.vault) {
+            Ok(key) => req.respond(json_reply(json!({ "key": key })))?,
+            Err(e) => req.respond(json_reply(json!({ "error": e.to_string() })).with_status_code(500))?,
+        },
+        (Method::Post, "/api/push/subscribe") => {
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body)?;
+            let res = serde_json::from_str::<Value>(&body).map_err(Into::into).and_then(|sub| push::subscribe(&cfg.vault, &sub));
+            match res {
+                Ok(new) => {
+                    // A new device gets one right away, so the owner sees it works.
+                    if new {
+                        let ok = push::send_all(&cfg.vault, &json!({ "title": "Brain", "body": "Notifications are on." }));
+                        eprintln!("push: device subscribed, test sent to {ok:?}");
+                    }
+                    req.respond(json_reply(json!({ "new": new })))?
+                }
+                Err(e) => req.respond(json_reply(json!({ "error": e.to_string() })).with_status_code(400))?,
+            }
+        }
         (Method::Get, path) => {
             eprintln!("GET {path}{}", if req.url().contains("token=") { " (with ?token=)" } else { "" });
             match WEB.iter().find(|(p, ..)| *p == path || (*p == "/" && path == "/index.html")) {
@@ -541,6 +566,13 @@ fn handle(mut req: tiny_http::Request, cfg: &Config) -> Result<()> {
             };
             if let Err(e) = res {
                 on(Event::Notice(format!("Error: {e}")));
+            }
+            // After the first reply, a proper title in place of the first line; tried again next turn if it fails.
+            if chats::needs_title(vault, &id) && agent_cmd().is_none() {
+                match turn::name(vault, &id) {
+                    Ok(t) => send(json!({ "type": "title", "text": t })),
+                    Err(e) => eprintln!("chat {id}: no title: {e}"),
+                }
             }
             send(json!({ "type": "done" }));
             let _ = w.write_all(b"0\r\n\r\n").and_then(|_| w.flush());

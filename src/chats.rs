@@ -55,20 +55,37 @@ pub fn append(vault: &Path, id: &str, entry: &Value) -> Result<()> {
     writeln!(f, "{entry}")?;
     if entry["role"] == "user" && !file(vault, id, "json")?.exists() {
         let first = entry["content"].as_str().unwrap_or("").lines().next().unwrap_or("");
-        rename(vault, id, &first.chars().take(TITLE_CHARS).collect::<String>())?;
+        write_meta(vault, id, &first.chars().take(TITLE_CHARS).collect::<String>(), true)?;
     }
     Ok(())
 }
 
+fn meta(vault: &Path, id: &str) -> Value {
+    file(vault, id, "json").ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// `auto`: a stand-in title (the first line), to be replaced by a proper one after the first reply (turn::name).
+fn write_meta(vault: &Path, id: &str, title: &str, auto: bool) -> Result<()> {
+    fs::create_dir_all(dir(vault))?;
+    let mut m = json!({ "title": title.trim().chars().take(TITLE_CHARS).collect::<String>() });
+    if auto {
+        m["auto"] = true.into();
+    }
+    fs::write(file(vault, id, "json")?, m.to_string())?;
+    Ok(())
+}
+
+/// The chat still has its stand-in title: not named by the model or renamed by the owner yet.
+pub fn needs_title(vault: &Path, id: &str) -> bool {
+    meta(vault, id)["auto"] == true
+}
+
 pub fn title(vault: &Path, id: &str) -> String {
-    let meta: Value = file(vault, id, "json").ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    meta["title"].as_str().unwrap_or("").to_string()
+    meta(vault, id)["title"].as_str().unwrap_or("").to_string()
 }
 
 pub fn rename(vault: &Path, id: &str, title: &str) -> Result<()> {
-    fs::create_dir_all(dir(vault))?;
-    fs::write(file(vault, id, "json")?, json!({ "title": title.trim() }).to_string())?;
-    Ok(())
+    write_meta(vault, id, title, false)
 }
 
 pub fn delete(vault: &Path, id: &str) -> Result<()> {
@@ -152,8 +169,10 @@ mod tests {
         append(&vault, "c1", &json!({ "role": "user", "content": "later" })).unwrap();
         assert_eq!(load(&vault, "c1").unwrap().len(), 2);
         assert_eq!(title(&vault, "c1"), "first line");
+        assert!(needs_title(&vault, "c1"));
         rename(&vault, "c1", " Trip ").unwrap();
         assert_eq!(list(&vault), [json!({ "id": "c1", "title": "Trip", "updated": list(&vault)[0]["updated"] })]);
+        assert!(!needs_title(&vault, "c1"));
         delete(&vault, "c1").unwrap();
         assert!(list(&vault).is_empty() && load(&vault, "c1").unwrap().is_empty());
         assert!(append(&vault, "../x", &json!({})).is_err());
