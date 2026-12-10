@@ -69,8 +69,10 @@ const local = { get: k => { try { return localStorage.getItem(k); } catch { retu
 // Kept in memory too, so it still works when storage is blocked (private tab, in-app browser).
 let memToken = '';
 const store = { get: () => local.get('token') || memToken, set: v => { memToken = v; local.set('token', v); } };
-const urlToken = new URLSearchParams(location.search).get('token');
-if (urlToken) { store.set(urlToken); history.replaceState(null, '', location.pathname); }
+// ?chat= comes from a tapped reminder (sw.js): open that chat.
+const params = new URLSearchParams(location.search), urlToken = params.get('token'), urlChat = params.get('chat');
+if (urlToken) store.set(urlToken);
+if (urlToken || urlChat) history.replaceState(null, '', location.pathname);
 // fetch with the token; on 401 asks for it once and retries.
 async function api(path, opts = {}) {
   const go = () => fetch(path, { ...opts, headers:{ ...opts.headers, 'Authorization':'Bearer ' + store.get() } });
@@ -125,7 +127,7 @@ async function openChat(id) {
 }
 function newChat() { openChat(newId()); t.focus(); }
 $('n').addEventListener('click', newChat);
-chatId ? openChat(chatId) : newChat();
+urlChat ? openChat(urlChat) : chatId ? openChat(chatId) : newChat();
 
 // Chat list: tap to resume; rename and delete per row.
 $('c').addEventListener('click', async () => {
@@ -173,6 +175,8 @@ const pushKey = async () => {
   return Uint8Array.from(b, c => c.charCodeAt(0));
 };
 const saveSub = async sub => { const r = await api('api/push/subscribe', jsonBody('POST', sub)); if (!r.ok) throw failed(r); };
+// A reminder tapped while the app is open: show its chat.
+navigator.serviceWorker?.addEventListener('message', e => e.data?.chat && openChat(e.data.chat));
 // Already on: make sure the server still has this device (no-op if it does).
 sw.then(reg => reg?.pushManager?.getSubscription()).then(sub => sub && saveSub(sub)).catch(() => {});
 // Top of the Chats panel, until notifications are on.

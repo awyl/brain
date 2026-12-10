@@ -124,7 +124,9 @@ fn exec(llm: &Llm, vault: &Path, name: &str, args: &Value, on: &mut dyn FnMut(Ev
         return batch(llm, vault, args, on);
     }
     on(Event::Status(summary(name, args)));
-    match local(vault, name, args) {
+    // The chat this turn belongs to (turn.rs names the session after it), so a reminder can come back to it.
+    let chat = llm.session.strip_prefix("brain-chat-");
+    match local(vault, chat, name, args) {
         Some(r) => r,
         None => mcp_tool(llm, name, args),
     }
@@ -270,11 +272,11 @@ fn local_tools() -> Vec<Value> {
 }
 
 /// A local tool's result, or None if `name` isn't local (then it's an MCP tool).
-fn local(vault: &Path, name: &str, args: &Value) -> Option<Result<String>> {
-    ["read", "write", "edit", "run", "remind", "reminders"].contains(&name).then(|| local_tool(vault, name, args))
+fn local(vault: &Path, chat: Option<&str>, name: &str, args: &Value) -> Option<Result<String>> {
+    ["read", "write", "edit", "run", "remind", "reminders"].contains(&name).then(|| local_tool(vault, chat, name, args))
 }
 
-fn local_tool(vault: &Path, name: &str, args: &Value) -> Result<String> {
+fn local_tool(vault: &Path, chat: Option<&str>, name: &str, args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().ok_or_else(|| format!("missing argument {k:?}"));
     match name {
             "read" => Ok(fs::read_to_string(vault_path(vault, arg("path")?)?)?),
@@ -308,7 +310,7 @@ fn local_tool(vault: &Path, name: &str, args: &Value) -> Result<String> {
                 }
                 Ok(s)
             }
-            "remind" => crate::reminders::add(vault, arg("at")?, arg("text")?, chrono::Local::now()),
+            "remind" => crate::reminders::add(vault, arg("at")?, arg("text")?, chat, chrono::Local::now()),
             "reminders" => crate::reminders::list(vault, args["cancel"].as_str().filter(|c| !c.is_empty())),
             _ => unreachable!(),
         }

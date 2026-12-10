@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde_json::{Value, json};
 
-use crate::{Result, push};
+use crate::{Result, chats, push};
 
 /// How often `watch` looks for due reminders: they go out at most this late.
 const TICK: Duration = Duration::from_secs(30);
@@ -44,8 +44,8 @@ fn until(d: chrono::Duration) -> String {
     }
 }
 
-/// Tool `remind`: `when` is local "YYYY-MM-DD HH:MM".
-pub fn add(vault: &Path, when: &str, text: &str, now: DateTime<Local>) -> Result<String> {
+/// Tool `remind`: `when` is local "YYYY-MM-DD HH:MM"; `chat` is the chat it was set in, if any.
+pub fn add(vault: &Path, when: &str, text: &str, chat: Option<&str>, now: DateTime<Local>) -> Result<String> {
     let naive = NaiveDateTime::parse_from_str(when.trim(), "%Y-%m-%d %H:%M").map_err(|_| format!("`at` must be \"YYYY-MM-DD HH:MM\", got {when:?}"))?;
     let t = Local.from_local_datetime(&naive).earliest().ok_or("that time doesn't exist here (clock change)")?;
     if t <= now {
@@ -57,7 +57,7 @@ pub fn add(vault: &Path, when: &str, text: &str, now: DateTime<Local>) -> Result
     // Short ids for the model to cancel by; one is reused only after the reminder holding it is gone.
     let id = with(vault, |list| {
         let n = list.iter().filter_map(|r| r["id"].as_str()?.strip_prefix('r')?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-        list.push(json!({ "id": format!("r{n}"), "at": t.to_rfc3339(), "text": text.trim() }));
+        list.push(json!({ "id": format!("r{n}"), "at": t.to_rfc3339(), "text": text.trim(), "chat": chat }));
         Ok(format!("r{n}"))
     })?;
     Ok(format!("Reminder {id} set for {} ({}): {}", t.format(SHOWN), until(t - now), text.trim()))
@@ -96,10 +96,11 @@ fn tick(vault: &Path) -> Result<()> {
             if at(r).is_none_or(|t| t > now) {
                 return true;
             }
-            match push::send_all(vault, &json!({ "title": "Reminder", "body": r["text"] })) {
+            match push::send_all(vault, &json!({ "title": "Reminder", "body": r["text"], "chat": r["chat"] })) {
                 Ok(0) => true,
                 Ok(_) => {
                     eprintln!("reminder {} sent", r["id"].as_str().unwrap_or(""));
+                    note(vault, r);
                     false
                 }
                 Err(e) => {
@@ -110,6 +111,18 @@ fn tick(vault: &Path) -> Result<()> {
         });
         result
     })
+}
+
+/// The sent reminder also goes into the chat it was set in (unless that chat is gone), so a reply there can
+/// act on it ("done", "snooze 1 h"): the model sees it after its last reply.
+fn note(vault: &Path, r: &Value) {
+    let Some(id) = r["chat"].as_str() else { return };
+    if chats::load(vault, id).is_ok_and(|e| !e.is_empty()) {
+        let text = format!("⏰ Reminder: {}", r["text"].as_str().unwrap_or(""));
+        if let Err(e) = chats::append(vault, id, &json!({ "type": "notice", "text": text })) {
+            eprintln!("reminder: chat {id}: {e}");
+        }
+    }
 }
 
 /// `brain serve`: forever, send reminders when due.
@@ -131,16 +144,28 @@ mod tests {
         let vault = std::env::temp_dir().join(format!("brain-reminders-test-{}", std::process::id()));
         fs::create_dir_all(vault.join(".git")).unwrap();
         let now = Local.with_ymd_and_hms(2026, 12, 8, 18, 30, 0).unwrap();
-        assert!(add(&vault, "2026-12-08 18:00", "late", now).unwrap_err().to_string().contains("has passed"));
-        assert!(add(&vault, "tomorrow", "x", now).is_err());
-        let r = add(&vault, "2026-12-11 09:00", "Call the dentist", now).unwrap();
+        assert!(add(&vault, "2026-12-08 18:00", "late", None, now).unwrap_err().to_string().contains("has passed"));
+        assert!(add(&vault, "tomorrow", "x", None, now).is_err());
+        let r = add(&vault, "2026-12-11 09:00", "Call the dentist", None, now).unwrap();
         assert!(r.ends_with("set for Fri 11 Dec 09:00 (in 2 d 14 h): Call the dentist"), "{r}");
-        assert!(add(&vault, "2026-12-08 20:05", "Stretch", now).unwrap().contains("(in 1 h 35 min)"));
+        assert!(add(&vault, "2026-12-08 20:05", "Stretch", None, now).unwrap().contains("(in 1 h 35 min)"));
         let l = list(&vault, None).unwrap();
         assert!(l.find("Stretch").unwrap() < l.find("dentist").unwrap(), "soonest first: {l}");
         let id = l.split(' ').next().unwrap().to_string();
         assert_eq!(list(&vault, Some(&id)).unwrap().lines().count(), 2);
         assert!(list(&vault, Some(&id)).is_err());
+        fs::remove_dir_all(&vault).unwrap();
+    }
+
+    #[test]
+    fn noted_in_its_chat_unless_gone() {
+        let vault = std::env::temp_dir().join(format!("brain-reminders-note-{}", std::process::id()));
+        chats::append(&vault, "c1", &json!({ "role": "user", "content": "hi" })).unwrap();
+        note(&vault, &json!({ "text": "Stretch", "chat": "c1" }));
+        note(&vault, &json!({ "text": "Stretch", "chat": "gone" }));
+        note(&vault, &json!({ "text": "Stretch", "chat": null }));
+        assert_eq!(chats::load(&vault, "c1").unwrap()[1], json!({ "type": "notice", "text": "⏰ Reminder: Stretch" }));
+        assert!(chats::load(&vault, "gone").unwrap().is_empty());
         fs::remove_dir_all(&vault).unwrap();
     }
 }

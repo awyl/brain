@@ -103,6 +103,7 @@ Chats live on the server, in `$VAULT_DIR/.git/chats/` (`<id>.jsonl` transcript, 
 Say "remind me Friday 9am to call the dentist" and the agent sets it (tools `remind`, `reminders` to list or cancel). When due, `brain serve` sends a notification to every subscribed device, checking every 30 s.
 
 - Turn on: **Chats**, then **Turn on notifications**. A test notification confirms it. On iPhone this only works once the app is on the home screen (Share, Add to Home Screen), iOS 16.4+.
+- A reminder remembers the chat it was set in. Tapping the notification opens that chat, and the reminder appears there as `⏰ Reminder: …`, so you can answer it in place ("done", "snooze 1 h").
 - Pending reminders: `.git/reminders.json`; subscribed devices: `.git/push.json`; the server's push key: `.git/brain-vapid`. None is committed. Deleting `brain-vapid` cuts off every device until it subscribes again.
 - A reminder stays pending until a device got it, so one due while the server was down, or before any device subscribed, arrives late instead of never.
 
