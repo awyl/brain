@@ -270,6 +270,19 @@ fn run(server: Server, cfg: Config) {
     }
     let vault = cfg.vault.clone();
     thread::spawn(move || reminders::watch(&vault));
+    // Chats untouched for CHAT_KEEP_DAYS (default 90; 0 keeps them forever) go, checked at start and daily.
+    let keep = env::var("CHAT_KEEP_DAYS").ok().and_then(|d| d.parse().ok()).unwrap_or(90);
+    if keep > 0 {
+        let vault = cfg.vault.clone();
+        thread::spawn(move || loop {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+            match chats::prune(&vault, keep, now) {
+                0 => {}
+                n => eprintln!("chats: deleted {n} unused for {keep}+ days"),
+            }
+            thread::sleep(std::time::Duration::from_secs(86_400));
+        });
+    }
     let cfg = std::sync::Arc::new(cfg);
     for req in server.incoming_requests() {
         let cfg = cfg.clone();

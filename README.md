@@ -68,6 +68,7 @@ Open that on the phone in Safari, then Share → Add to Home Screen. The page sa
 | `TZ` | Time zone for reminders and `TIDY_AT`, e.g. `Asia/Kuala_Lumpur`. Set it if the server's clock isn't on your time. |
 | `PUSH_CONTACT` | `mailto:` or `https:` contact sent to push services with each notification (default `mailto:brain@example.com`). |
 | `CHAT_COMPACT_AT` | Prompt tokens above which a chat's oldest turns are summarized (default `128000`). |
+| `CHAT_KEEP_DAYS` | Chats unused this many days are deleted, checked at start and daily (default `90`; `0` keeps them forever). |
 | `AIPROXY_URL` / `AIPROXY_TOKEN` | aiproxy address (default `http://127.0.0.1:8080`) and its bearer token. |
 | `BRAIN_EMBED` | aiproxy embedding model for semantic search, e.g. `embeddings-local/bge-small-en-v1.5`. Unset: full-text only. |
 | `BRAIN_MCP` | aiproxy MCP servers the agent may use, comma-separated, e.g. `searxng,ctx7` (sent as `X-MCP-Servers`, so `name:token` works too). Unset: none. |

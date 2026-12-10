@@ -98,6 +98,12 @@ pub fn delete(vault: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes chats not used for `days` days; returns how many.
+pub fn prune(vault: &Path, days: u64, now: u64) -> usize {
+    let old = list(vault).into_iter().filter(|c| c["updated"].as_u64().is_some_and(|u| u + days * 86_400 < now));
+    old.filter(|c| c["id"].as_str().is_some_and(|id| delete(vault, id).is_ok())).count()
+}
+
 /// Every chat as {id, title, updated (unix seconds)}, most recently used first.
 pub fn list(vault: &Path) -> Vec<Value> {
     let mut chats: Vec<(u64, Value)> = fs::read_dir(dir(vault))
@@ -173,6 +179,11 @@ mod tests {
         rename(&vault, "c1", " Trip ").unwrap();
         assert_eq!(list(&vault), [json!({ "id": "c1", "title": "Trip", "updated": list(&vault)[0]["updated"] })]);
         assert!(!needs_title(&vault, "c1"));
+        let now = list(&vault)[0]["updated"].as_u64().unwrap();
+        assert_eq!(prune(&vault, 1, now), 0);
+        assert_eq!(prune(&vault, 1, now + 2 * 86_400), 1);
+        assert!(list(&vault).is_empty());
+        append(&vault, "c1", &json!({ "role": "user", "content": "again" })).unwrap();
         delete(&vault, "c1").unwrap();
         assert!(list(&vault).is_empty() && load(&vault, "c1").unwrap().is_empty());
         assert!(append(&vault, "../x", &json!({})).is_err());
